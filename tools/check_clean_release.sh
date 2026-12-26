@@ -45,6 +45,7 @@ while IFS= read -r -d '' f; do
         fi
     fi
 done < <(find . -maxdepth 4 -type f \
+    ! -path './.git' \
     ! -path './.git/*' \
     ! -name '*.mars' \
     ! -name '*.egd4' \
@@ -80,8 +81,8 @@ for df in data/*.egd4 data/*.bin; do
 done
 
 echo "=== [3/4] Checking for stray VCS metadata ==="
-if [ -d .git ]; then
-    echo "  [WARN] .git directory present in tree (expected in a git checkout)"
+if [ -e .git ]; then
+    echo "  [WARN] .git metadata present in tree (expected in a git checkout or worktree)"
 fi
 
 echo "=== [4/4] Verifying dataset SHA-256 manifest (relative paths) ==="

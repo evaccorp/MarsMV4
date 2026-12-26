@@ -135,25 +135,27 @@ Mars v4 is engineered as a **zero-framework C++/GPU codebase** with two parallel
 
 ---
 
-## 4. Cross-Platform Performance Comparison (RTX 4090 + i9-13900K vs. Apple M4 Max)
+## 4. Cross-Platform Performance Comparison (RTX 4090 + i9-13900K vs. Apple M4 Max &amp; M5 Max)
 
 ### 4.1 Forward Kernel Breakdown (`B = 256`, `K = 3 + 6 + Km 4`) &amp; Search Throughput
 
-| Metric | NVIDIA RTX 4090 + i9-13900K (`src/`, CUDA `sm_89`) | Apple M4 Max (`mac/`, Metal 3.1 + NEON) | Ratio (4090 / M4 Max) |
-| :--- | ---: | ---: | ---: |
-| **Total Forward (`B = 256`)** | **`0.270 ms/batch` (`948.1 K bd/s`)** | **`1.368 ms/batch` (`187.1 K bd/s`)** | `5.07×` |
-| &nbsp;&nbsp;↳ `L0` (SWAR Hopf + Embed) | `0.022 ms` | `0.063 ms` | `2.86×` |
-| &nbsp;&nbsp;↳ `AxS0` (Dual-Stage $S_0 P_{\text{in}}^T$) | `0.004 ms` | `0.019 ms` | `4.75×` |
-| &nbsp;&nbsp;↳ `9 × Attn` (Flash $S^2$ Attention) | `0.119 ms` | `0.649 ms` | `5.45×` |
-| &nbsp;&nbsp;↳ `9 × React` (Axial MLP + LLG) | `0.055 ms` | `0.296 ms` | `5.38×` |
-| &nbsp;&nbsp;↳ `V-Cycle` (Kadanoff $64 \to 17 \to 64$) | `0.021 ms` | `0.062 ms` | `2.95×` |
-| &nbsp;&nbsp;↳ `RO` (15-Reg Macro PDE + Readout) | `0.045 ms` | `0.181 ms` | `4.02×` |
-| **Unified GPU-MCTS (Cold 10K sims)** | **`872 K sims/s`** *(128-SM, `B=256`)* | **`152.3 K sims/s`** *(`65.72 ms`)* | `5.73×` |
-| **Unified GPU-MCTS (Warm Self-Play)** | **`918 K sims/s`** *(@ 200 ms)* | **`462.5 K sims/s`** *(@ 50 ms/mv)* | `1.98×` |
-| **1-Core CPU Reference (`marsv4_cpu`)** | AVX2 FP32 reference | **`0.687 ms/bd`** *(ARM64 NEON FP32)* | — |
-| **GPU-vs-CPU Parity (`Probe-400`)** | `Leg 100.0%`, `MAE 0.350` | **`Top1 399/400`**, `mean\|dV\| 4.72e-04`, `max\|dV\| 5.29e-03` | Exact parity |
+| Metric | NVIDIA RTX 4090 + i9-13900K (`src/`, CUDA `sm_89`) | Apple M4 Max (`mac/`, Metal 3.1 + NEON) | Apple M5 Max (`mac/`, Metal 3.1 + NEON) | Ratio (M5 / M4) |
+| :--- | ---: | ---: | ---: | ---: |
+| **Total Forward (`B = 256`)** | **`0.270 ms/batch` (`948.1 K bd/s`)** | **`1.368 ms/batch` (`187.1 K bd/s`)** | **`0.845 ms/batch` (`302.9 K bd/s`)** | `1.62×` |
+| &nbsp;&nbsp;↳ `L0` (SWAR Hopf + Embed) | `0.022 ms` | `0.063 ms` | `0.037 ms` | `1.70×` |
+| &nbsp;&nbsp;↳ `AxS0` (Dual-Stage $S_0 P_{\text{in}}^T$) | `0.004 ms` | `0.019 ms` | `0.012 ms` | `1.58×` |
+| &nbsp;&nbsp;↳ `9 × Attn` (Flash $S^2$ Attention) | `0.119 ms` | `0.649 ms` | `0.382 ms` | `1.70×` |
+| &nbsp;&nbsp;↳ `9 × React` (Axial MLP + LLG) | `0.055 ms` | `0.296 ms` | `0.183 ms` | `1.62×` |
+| &nbsp;&nbsp;↳ `V-Cycle` (Kadanoff $64 \to 17 \to 64$) | `0.021 ms` | `0.062 ms` | `0.037 ms` | `1.68×` |
+| &nbsp;&nbsp;↳ `RO` (15-Reg Macro PDE + Readout) | `0.045 ms` | `0.181 ms` | `0.114 ms` | `1.59×` |
+| **Unified GPU-MCTS (Cold 10K sims)** | **`872 K sims/s`** *(128-SM, `B=256`)* | **`152.3 K sims/s`** *(`65.72 ms`)* | **`232.3 K sims/s`** *(`43.09 ms`)* | `1.53×` |
+| **Unified GPU-MCTS (Warm Self-Play)** | **`918 K sims/s`** *(@ 200 ms)* | **`462.5 K sims/s`** *(@ 50 ms/mv)* | **`572.3 K sims/s`** *(4g mean @ 50 ms/mv; peak `585.0 K`)* | `1.24×` |
+| **1-Core CPU Reference (`marsv4_cpu`)** | AVX2 FP32 reference | **`0.687 ms/bd`** *(ARM64 NEON FP32)* | **`0.628 ms/bd`** *(ARM64 NEON FP32)* | `1.09×` |
+| **GPU-vs-CPU Parity (`Probe-400`)** | `Leg 100.0%`, `MAE 0.350` | **`Top1 399/400`**, `mean\|dV\| 4.72e-04`, `max\|dV\| 5.29e-03` | **`Top1 399/400`**, `mean\|dV\| 4.72e-04`, `max\|dV\| 5.29e-03` | Exact parity |
 
 *M4 Max optimization progression (inside `mac/`): raw forward improved from `1.666 → 1.368 ms` (`+21.7%`), `RO` dropped `0.375 → 0.181 ms` (`2.07×`), cold 10K-sim MCTS rose `119.1 → 152.3 K sims/s` (`+27.9%`), and warm self-play rose `295.7 → 462.5 K sims/s` (`+56.4%`).*
+
+*Apple M5 Max hardware notes (18-core CPU = 6 Super + 12 Performance cores, 128 GB Unified Memory): raw Metal forward narrows the RTX 4090 gap from `5.07×` (M4 Max) to `3.13×` (M5 Max), and auto-detecting all non-Efficiency core tiers (`DefaultAppleSolverThreads()` = 18 on M5 Max, 10 on M4 Max) raises NEON OpenMP exact endgame solving on 8×19-empty boards from `298.3 Mnps` (`10t`) to **`405.0 Mnps`** (`18t`, `+35.8%`).*
 
 ---
 
