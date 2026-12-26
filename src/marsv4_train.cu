@@ -8906,8 +8906,10 @@ int marsv4_train_main(int argc, char** argv) {
         else if (a == "--seed" && i + 1 < argc)        seed = uint32_t(std::atoi(argv[++i]));
     }
 
-    InitV4GeoTables();
-    if (mode == "verify") return VerifyV4Gates(val_path) ? 0 : 1;
+    if (mode == "verify") {
+        InitV4GeoTables();
+        return VerifyV4Gates(val_path) ? 0 : 1;
+    }
 
     const bool use_mp2s = (opt_name == "mp2s");
     if (sched_name.empty()) sched_name = use_mp2s ? "wsd" : "cos";
@@ -8926,6 +8928,11 @@ int marsv4_train_main(int argc, char** argv) {
     const int N_all = int(all_data.size());
     const int N_val = std::min(4000, std::max(500, N_all / 20));
     const int N_tr  = N_all - N_val;
+    if (N_tr < batch_size) {
+        std::fprintf(stderr, "Training needs a full batch of %d after reserving %d validation records; dataset has %d records.\n",
+                     batch_size, N_val, N_all);
+        return 1;
+    }
     std::vector<DistillSampleV4> val_data(all_data.begin() + N_tr, all_data.end());
     all_data.resize(size_t(N_tr));
 
@@ -8943,6 +8950,7 @@ int marsv4_train_main(int argc, char** argv) {
     if (k1_ov > 0) sp.K1 = k1_ov;
     if (k2_ov > 0) sp.K2 = k2_ov;
 
+    InitV4GeoTables();
     CudaV4Engine eng(sp, std::max(batch_size, 1024), 16, true);
     eng.UploadParams(P);
 
