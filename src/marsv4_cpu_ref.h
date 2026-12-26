@@ -1227,7 +1227,8 @@ static inline double ForwardLossFp64V4(const V4Spec& sp, const std::vector<doubl
                                 const double* tpi, const double* lm, double tv, double tm,
                                 double lam_leg, double lam_val, double lam_mar,
                                 double* out_lg, double* out_v, double* out_m,
-                                bool q15_mode = false, double* max_norm_err = nullptr) {
+                                bool q15_mode = false, double* max_norm_err = nullptr,
+                                bool quantize_weights_to_q15 = true) {
     const int H = sp.H, D = sp.D, Ktot = K1 + K2;
     auto q15 = [&](double x) -> double {
         if (!q15_mode) return x;
@@ -1242,7 +1243,7 @@ static inline double ForwardLossFp64V4(const V4Spec& sp, const std::vector<doubl
     };
 
     std::vector<double> Pw = P;
-    if (q15_mode) {
+    if (q15_mode && quantize_weights_to_q15) {
         for (const auto& span : sp.spans) {
             double amax = 1e-6;
             for (int i = 0; i < span.sz; ++i) amax = std::max(amax, std::fabs(Pw[span.off + i]));
@@ -2973,7 +2974,7 @@ static inline Q15ParityRes RunQ15ParityV4(const V4Spec& sp, const std::vector<fl
         double lgf[65], vf=0, mf=0, lgq[65], vq=0, mq=0, lg8[65], v8=0, m8=0, ne=0;
         ForwardLossFp64V4(sp, P,  bd, sp.K1, sp.K2, nullptr, nullptr, 0, 0, 0, 0, 0, lgf, &vf, &mf, false, nullptr);
         ForwardLossFp64V4(sp, P,  bd, sp.K1, sp.K2, nullptr, nullptr, 0, 0, 0, 0, 0, lgq, &vq, &mq, true, &ne);
-        ForwardLossFp64V4(sp, P8, bd, sp.K1, sp.K2, nullptr, nullptr, 0, 0, 0, 0, 0, lg8, &v8, &m8, true, nullptr);
+        ForwardLossFp64V4(sp, P8, bd, sp.K1, sp.K2, nullptr, nullptr, 0, 0, 0, 0, 0, lg8, &v8, &m8, true, nullptr, false);
         mne_q = std::max(mne_q, ne);
         auto score = [&](const double lg[65], double v, int& lo, int& t1, int& nr, int& vs, double& ma) {
             int rtop = int(std::max_element(lg, lg + 65) - lg);
