@@ -198,6 +198,10 @@ int main(int argc, char** argv) {
     if (cmd == "bench") {
         auto val = LoadTier1(probe);
         const int N = int(val.size());
+        if (N == 0) {
+            std::fprintf(stderr, "No probe positions in %s\n", probe.c_str());
+            return 1;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         int leg_ok = 0, t1 = 0, nr = 0, vs_ok = 0, vn = 0;
         double mae = 0.0;
