@@ -570,6 +570,7 @@ public:
     float mar_blend    = 0.0f;
     float mar_scale    = 8.5f;
     bool  cache_inited = false;
+    double avg_step_ms = 0.0;
 
     id<MTLBuffer> AllocBuf(size_t bytes) {
         id<MTLBuffer> buf = [device newBufferWithLength:std::max<size_t>(16, bytes) options:MTLResourceStorageModeShared];
@@ -1301,6 +1302,295 @@ public:
         r.pv_len = pvl;
     }
 
+    struct RootTacSignals {
+        float margin       = 0.0f;  // p1 - p2 at root
+        float tac_surprise = 0.0f;  // max_k(-v_child[k]) - (-v_child[pol_top1])
+        float val_shock    = 0.0f;  // |v_root - max_k(-v_child[k])|
+        bool  valid        = false;
+    };
+
+    static inline uint32_t HashBoardCpu(uint64_t my, uint64_t opp) {
+        uint64_t h = my * 0x9e3779b97f4a7c15ULL ^ (opp * 0xbf58476d1ce4e5b9ULL);
+        h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27; h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        return uint32_t(h) & uint32_t(kCacheSize - 1);
+    }
+
+    void InitNodeCpu(int nid, uint64_t m, uint64_t o) const {
+        uint64_t* t_my        = static_cast<uint64_t*>(b_t_my.contents);
+        uint64_t* t_opp       = static_cast<uint64_t*>(b_t_opp.contents);
+        uint8_t*  t_nm        = static_cast<uint8_t*>(b_t_num_moves.contents);
+        uint8_t*  t_term      = static_cast<uint8_t*>(b_t_is_term.contents);
+        int32_t*  t_state     = static_cast<int32_t*>(b_t_node_state.contents);
+        uint8_t*  t_moves     = static_cast<uint8_t*>(b_t_moves.contents);
+        int32_t*  t_child     = static_cast<int32_t*>(b_t_child.contents);
+        MctsEdge* t_edges     = static_cast<MctsEdge*>(b_t_edges.contents);
+        int32_t*  t_node_n    = static_cast<int32_t*>(b_t_node_n.contents);
+        int32_t*  t_node_done = static_cast<int32_t*>(b_t_node_done.contents);
+        float*    t_node_w    = static_cast<float*>(b_t_node_w.contents);
+        float*    t_node_v    = static_cast<float*>(b_t_node_v.contents);
+        float*    t_term_val  = static_cast<float*>(b_t_term_val.contents);
+
+        const size_t base = size_t(nid) * kMaxMoves;
+        t_my[nid] = m; t_opp[nid] = o;
+        t_node_n[nid] = 0; t_node_done[nid] = 0; t_node_w[nid] = 0.0f; t_node_v[nid] = 0.0f;
+        const uint64_t leg = ExactEndgameSolver::LegalMovesSimd(m, o);
+        int nm = 0;
+        if (leg != 0ULL) {
+            t_term[nid] = 0; t_state[nid] = 0;
+            uint64_t rem = leg;
+            while (rem && nm < kMaxMoves) {
+                const int sq = __builtin_ctzll(rem); rem &= rem - 1ULL;
+                t_moves[base + nm] = uint8_t(sq);
+                ++nm;
+            }
+            t_nm[nid] = uint8_t(nm);
+        } else if (ExactEndgameSolver::LegalMovesSimd(o, m) != 0ULL) {
+            t_term[nid] = 0; t_state[nid] = 0;
+            t_nm[nid] = 1; t_moves[base] = 64; nm = 1;
+        } else {
+            t_term[nid] = 1; t_state[nid] = 2; t_nm[nid] = 0;
+            const int diff = __builtin_popcountll(m) - __builtin_popcountll(o);
+            const float tv = (diff > 0) ? 1.0f : ((diff < 0) ? -1.0f : 0.0f);
+            t_term_val[nid] = tv; t_node_v[nid] = tv;
+        }
+        for (int k = 0; k < nm; ++k) {
+            t_child[base + k] = -1;
+            t_edges[base + k] = MctsEdge{0.0f, 0.0f, 0, 0};
+        }
+    }
+
+    void ExpandFromLogitsCpu(int nid, const float* lg, float val) const {
+        const uint8_t* t_nm    = static_cast<const uint8_t*>(b_t_num_moves.contents);
+        const uint8_t* t_moves = static_cast<const uint8_t*>(b_t_moves.contents);
+        MctsEdge*      t_edges = static_cast<MctsEdge*>(b_t_edges.contents);
+        float*         t_node_v = static_cast<float*>(b_t_node_v.contents);
+        int32_t*       t_state  = static_cast<int32_t*>(b_t_node_state.contents);
+
+        const int nm = int(t_nm[nid]);
+        const size_t base = size_t(nid) * kMaxMoves;
+        t_node_v[nid] = val;
+        if (nm <= 0) return;
+        if (nm == 1) {
+            t_edges[base].prior = 1.0f;
+            t_state[nid] = 2;
+            return;
+        }
+        float mx = -1e30f;
+        for (int k = 0; k < nm; ++k) mx = std::max(mx, lg[t_moves[base + k]]);
+        float exps[kMaxMoves];
+        float sm = 0.0f;
+        for (int k = 0; k < nm; ++k) {
+            const float e = std::exp((lg[t_moves[base + k]] - mx) * inv_pol_temp);
+            exps[k] = e; sm += e;
+        }
+        const float inv = 1.0f / std::max(sm, 1e-12f);
+        for (int k = 0; k < nm; ++k) t_edges[base + k].prior = exps[k] * inv;
+        t_state[nid] = 2;
+    }
+
+    // Unified-memory Step-0 Root + Ply-1 Batch Warmstart:
+    // Evaluates [root + all uncached ply-1 children] in ONE Metal dispatch (utilizing idle GPU cores
+    // when fill would otherwise be 1/256), pre-expanding depth 1 and computing free tactical signals!
+    RootTacSignals WarmstartRootCpu(const Othello8State& st, int max_sims, bool reuse_tree, bool skip_loop) {
+        RootTacSignals sig{};
+        MctsCtrl* ctrl = static_cast<MctsCtrl*>(b_ctrl.contents);
+        ctrl->max_sims   = max_sims;
+        ctrl->total_sims = 0;
+        ctrl->cache_hits = 0;
+        ctrl->batch_n    = 0;
+        ctrl->batch_cnt  = 0;
+        ctrl->batch_sum  = 0;
+        ctrl->done_flag  = 0;
+
+        uint64_t* t_my        = static_cast<uint64_t*>(b_t_my.contents);
+        uint64_t* t_opp       = static_cast<uint64_t*>(b_t_opp.contents);
+        uint8_t*  t_nm        = static_cast<uint8_t*>(b_t_num_moves.contents);
+        uint8_t*  t_term      = static_cast<uint8_t*>(b_t_is_term.contents);
+        int32_t*  t_state     = static_cast<int32_t*>(b_t_node_state.contents);
+        uint8_t*  t_moves     = static_cast<uint8_t*>(b_t_moves.contents);
+        int32_t*  t_child     = static_cast<int32_t*>(b_t_child.contents);
+        MctsEdge* t_edges     = static_cast<MctsEdge*>(b_t_edges.contents);
+        int32_t*  t_node_n    = static_cast<int32_t*>(b_t_node_n.contents);
+        int32_t*  t_node_done = static_cast<int32_t*>(b_t_node_done.contents);
+        float*    t_node_w    = static_cast<float*>(b_t_node_w.contents);
+        float*    t_term_val  = static_cast<float*>(b_t_term_val.contents);
+        MctsEvalCacheEntry* cache = static_cast<MctsEvalCacheEntry*>(b_cache.contents);
+
+        // 1. Check 2-ply tree reuse directly on unified memory (0 GPU roundtrip)
+        bool reused = false;
+        if (reuse_tree && ctrl->node_cnt > 0 && ctrl->node_cnt < (kMaxNodes * 7) / 8) {
+            const int r = ctrl->root_id;
+            if (r >= 0 && r < kMaxNodes) {
+                if (t_my[r] == st.my && t_opp[r] == st.opp) reused = true;
+                else {
+                    const int nm = int(t_nm[r]);
+                    for (int k = 0; k < nm && !reused; ++k) {
+                        const int c1 = t_child[size_t(r) * kMaxMoves + k];
+                        if (c1 < 0 || c1 >= kMaxNodes) continue;
+                        if (t_my[c1] == st.my && t_opp[c1] == st.opp) { ctrl->root_id = c1; reused = true; break; }
+                        const int nm2 = int(t_nm[c1]);
+                        for (int j = 0; j < nm2 && !reused; ++j) {
+                            const int c2 = t_child[size_t(c1) * kMaxMoves + j];
+                            if (c2 < 0 || c2 >= kMaxNodes) continue;
+                            if (t_my[c2] == st.my && t_opp[c2] == st.opp) { ctrl->root_id = c2; reused = true; break; }
+                        }
+                    }
+                }
+            }
+        }
+        if (reused) {
+            const int r = ctrl->root_id;
+            if (t_term[r] || t_state[r] == 2) return sig;
+        } else {
+            ctrl->root_id  = 0;
+            ctrl->node_cnt = 1;
+            InitNodeCpu(0, st.my, st.opp);
+        }
+
+        const int root = ctrl->root_id;
+        if (t_term[root]) return sig;
+
+        const int nm = int(t_nm[root]);
+        const bool do_ply1 = (!skip_loop && nm >= 2 && (max_sims <= 0 || max_sims > nm) &&
+                              ctrl->node_cnt + nm < kMaxNodes);
+
+        // 2. Gather [root] + (optional) all ply-1 children, hitting b_cache first
+        int eval_nids[kMaxMoves + 1];
+        int eval_slots[kMaxMoves + 1]; // >= 0 GPU batch slot, -1 cached, -2 terminal
+        int child_nids[kMaxMoves];
+        int n_gpu = 0;
+        int n_hits = 0;
+
+        uint64_t* bm = static_cast<uint64_t*>(b_batch_my.contents);
+        uint64_t* bo = static_cast<uint64_t*>(b_batch_opp.contents);
+
+        auto queue_node = [&](int nid, int idx) {
+            eval_nids[idx] = nid;
+            if (t_term[nid]) { eval_slots[idx] = -2; return; }
+            const uint64_t m = t_my[nid], o = t_opp[nid];
+            const uint32_t h = HashBoardCpu(m, o);
+            if (cache[h].my == m && cache[h].opp == o && (m | o) != 0ULL) {
+                eval_slots[idx] = -1;
+                ++n_hits;
+            } else {
+                eval_slots[idx] = n_gpu;
+                bm[n_gpu] = m;
+                bo[n_gpu] = o;
+                ++n_gpu;
+            }
+        };
+
+        queue_node(root, 0);
+        if (do_ply1) {
+            const size_t rbase = size_t(root) * kMaxMoves;
+            for (int k = 0; k < nm; ++k) {
+                const int cid = ctrl->node_cnt++;
+                child_nids[k] = cid;
+                t_child[rbase + k] = cid;
+                const int mv = int(t_moves[rbase + k]);
+                uint64_t cm, co;
+                if (mv == 64) { cm = st.opp; co = st.my; }
+                else {
+                    const uint64_t fl = ExactEndgameSolver::FlipsSimd(st.my, st.opp, mv);
+                    cm = st.opp & ~fl;
+                    co = st.my | (1ULL << mv) | fl;
+                }
+                InitNodeCpu(cid, cm, co);
+                queue_node(cid, 1 + k);
+            }
+        }
+
+        // 3. Single fused Metal dispatch for all uncached boards in [root + ply-1]
+        if (n_gpu > 0) {
+            ctrl->batch_n = n_gpu;
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            EncodeForward(enc, n_gpu);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            const float* lgs = static_cast<const float*>(b_logits.contents);
+            const float* vs  = static_cast<const float*>(b_val.contents);
+            const int total_items = do_ply1 ? (1 + nm) : 1;
+            for (int idx = 0; idx < total_items; ++idx) {
+                const int sl = eval_slots[idx];
+                if (sl < 0) continue;
+                const int nid = eval_nids[idx];
+                const uint64_t m = t_my[nid], o = t_opp[nid];
+                const uint32_t h = HashBoardCpu(m, o);
+                std::memcpy(cache[h].logits, lgs + size_t(sl) * 65, 65 * sizeof(float));
+                cache[h].val = vs[sl];
+                cache[h].my  = m;
+                cache[h].opp = o;
+            }
+            ctrl->batch_cnt = 1;
+            ctrl->batch_sum = n_gpu;
+        }
+
+        // 4. Expand root & all ply-1 children, back up exact 1-ply child values, compute tactical signals
+        const float* lgs = static_cast<const float*>(b_logits.contents);
+        const float* vs  = static_cast<const float*>(b_val.contents);
+        auto get_eval = [&](int idx, const float*& out_lg, float& out_v) {
+            const int sl = eval_slots[idx];
+            const int nid = eval_nids[idx];
+            if (sl == -2) { out_lg = nullptr; out_v = t_term_val[nid]; }
+            else if (sl == -1) {
+                const uint32_t h = HashBoardCpu(t_my[nid], t_opp[nid]);
+                out_lg = cache[h].logits; out_v = cache[h].val;
+            } else {
+                out_lg = lgs + size_t(sl) * 65; out_v = vs[sl];
+            }
+        };
+
+        const float* r_lg = nullptr; float r_v = 0.0f;
+        get_eval(0, r_lg, r_v);
+        ExpandFromLogitsCpu(root, r_lg, r_v);
+        t_node_done[root] = 1;
+        t_node_w[root]    = r_v;
+        ctrl->total_sims  = 1;
+        ctrl->cache_hits  = n_hits;
+
+        if (do_ply1) {
+            const size_t rbase = size_t(root) * kMaxMoves;
+            float p1 = -1.0f, p2 = -1.0f;
+            int pol_top1 = 0;
+            for (int k = 0; k < nm; ++k) {
+                const float pr = t_edges[rbase + k].prior;
+                if (pr > p1) { p2 = p1; p1 = pr; pol_top1 = k; }
+                else if (pr > p2) { p2 = pr; }
+            }
+            float best_cv = -2.0f, top1_cv = 0.0f;
+            float sum_root_w = r_v;
+            for (int k = 0; k < nm; ++k) {
+                const int cid = child_nids[k];
+                const float* c_lg = nullptr; float c_v = 0.0f;
+                get_eval(1 + k, c_lg, c_v);
+                if (!t_term[cid]) ExpandFromLogitsCpu(cid, c_lg, c_v);
+                t_node_done[cid] = 1;
+                t_node_w[cid]    = c_v;
+                const float my_v = -c_v;
+                t_edges[rbase + k].n = 1;
+                t_edges[rbase + k].w = my_v;
+                sum_root_w += my_v;
+                if (my_v > best_cv) best_cv = my_v;
+                if (k == pol_top1) top1_cv = my_v;
+            }
+            t_node_n[root]    = nm;
+            t_node_done[root] = 1 + nm;
+            t_node_w[root]    = sum_root_w;
+            ctrl->total_sims  = 1 + nm;
+
+            sig.margin       = std::max(0.0f, p1 - p2);
+            sig.tac_surprise = std::max(0.0f, best_cv - top1_cv);
+            sig.val_shock    = std::fabs(r_v - best_cv);
+            sig.valid        = true;
+        }
+        return sig;
+    }
+
     SearchStats Search(const Othello8State& st, int max_sims, double time_budget_ms,
                        bool reuse_tree = false, bool use_lcb = false,
                        bool smart_time = false, double min_ms = 0.0, double max_ms = 0.0,
@@ -1313,69 +1603,96 @@ public:
             double cur_target_ms = base_ms;
 
             MctsCtrl* ctrl = static_cast<MctsCtrl*>(b_ctrl.contents);
-            MctsResetParams rp{st.my, st.opp, max_sims, reuse_tree ? 1 : 0};
-            MctsSelectParams sp1{1, c_puct, vl_weight, fpu_red, inv_pol_temp};
             MctsSelectParams spB{max_B, c_puct, vl_weight, fpu_red, inv_pol_temp};
 
-            // Reset root + expand root in 1 command buffer
-            {
-                id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:pso_reset];
-                [enc setBuffer:b_ctrl         offset:0 atIndex:0];
-                [enc setBytes:&rp length:sizeof(rp)    atIndex:1];
-                [enc setBuffer:b_t_my         offset:0 atIndex:2];
-                [enc setBuffer:b_t_opp        offset:0 atIndex:3];
-                [enc setBuffer:b_t_num_moves  offset:0 atIndex:4];
-                [enc setBuffer:b_t_is_term    offset:0 atIndex:5];
-                [enc setBuffer:b_t_node_state offset:0 atIndex:6];
-                [enc setBuffer:b_t_moves      offset:0 atIndex:7];
-                [enc setBuffer:b_t_child      offset:0 atIndex:8];
-                [enc setBuffer:b_t_edges      offset:0 atIndex:9];
-                [enc setBuffer:b_t_node_n     offset:0 atIndex:10];
-                [enc setBuffer:b_t_node_done  offset:0 atIndex:11];
-                [enc setBuffer:b_t_node_w     offset:0 atIndex:12];
-                [enc setBuffer:b_t_node_v     offset:0 atIndex:13];
-                [enc setBuffer:b_t_term_val   offset:0 atIndex:14];
-                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                EncodeMctsStep(enc, sp1, 1);
-                [enc endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
+            const bool skip_loop = (max_sims <= 0 && hard_cap_ms > 0.0 && hard_cap_ms <= 0.35);
+
+            // Step 0: Unified-memory Root + Ply-1 Batch Warmstart (eliminates fill=1/256 cold start!)
+            const RootTacSignals tac = WarmstartRootCpu(st, max_sims, reuse_tree, skip_loop);
+
+            // Modulate smart-time thresholds using free Step-0 tactical signals (margin, tac_surprise, val_shock)
+            double eff_min_ms = min_ms;
+            int    min_root_n = 1000;
+            bool   tac_alert  = false;
+            if (smart_time && tac.valid) {
+                if (tac.margin >= 0.72f && tac.tac_surprise <= 0.025f && tac.val_shock <= 0.08f) {
+                    eff_min_ms = 0.65 * min_ms;
+                    min_root_n = 600;
+                } else if (tac.tac_surprise >= 0.08f || tac.val_shock >= 0.18f) {
+                    eff_min_ms = 1.25 * min_ms;
+                    tac_alert  = true;
+                }
             }
 
-            // Main GPU-MCTS batched command-buffer loop with adaptive step sizing & unified-memory smart-time!
-            const bool skip_loop = (max_sims <= 0 && hard_cap_ms > 0.0 && hard_cap_ms <= 0.35);
-            double est_step_ms = 1.45;
+            // Main GPU-MCTS batched command-buffer loop with adaptive warmup B_grid & self-calibrated step timing!
+            double full_step_ms = (avg_step_ms > 0.2) ? avg_step_ms : 2.50;
+            int loop_iters = 0;
+            const int32_t* t_done_ptr = static_cast<const int32_t*>(b_t_node_done.contents);
             for (; !skip_loop;) {
                 if (ctrl->done_flag) break;
+                if (max_sims > 0 && ctrl->total_sims >= max_sims) break;
                 double elapsed = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                const double lim = smart_time ? hard_cap_ms : cur_target_ms;
                 if (max_sims <= 0 && cur_target_ms > 0.0) {
-                    if (!smart_time && elapsed >= cur_target_ms - 0.6) break;
-                    if (smart_time && elapsed >= hard_cap_ms - 0.6) break;
+                    if (elapsed >= lim - 0.5) break;
                 }
-                int steps = graph_steps;
-                if (max_sims <= 0 && cur_target_ms > 0.0) {
-                    const double rem = std::max(0.0, cur_target_ms - elapsed);
-                    const int fit = std::max(1, int(std::floor(rem / std::max(0.6, est_step_ms))));
-                    steps = std::min(graph_steps, fit);
-                    if (smart_time && rem < 10.0) steps = std::min(steps, 2);
-                } else if (max_sims > 0) {
+
+                // Dynamic warmup B_grid + cost-aware step packing (zero idle 256-TG warmup, exact equal-clock budget!)
+                int est_done = t_done_ptr[ctrl->root_id];
+                int step_caps[16];
+                int max_steps = std::min(graph_steps, 16);
+                if (max_sims > 0) {
                     const int rem_s = std::max(0, max_sims - ctrl->total_sims);
                     if (rem_s <= 0) break;
                     const int avg_b = (ctrl->batch_cnt > 0) ? std::max(32, ctrl->batch_sum / ctrl->batch_cnt) : std::max(32, max_B / 2);
-                    steps = std::clamp((rem_s + avg_b - 1) / avg_b, 1, graph_steps);
+                    max_steps = std::clamp((rem_s + avg_b - 1) / avg_b, 1, max_steps);
+                } else if (smart_time && cur_target_ms - elapsed < 10.0) {
+                    max_steps = std::min(max_steps, 2);
                 }
+
+                int steps = 0;
+                double pred_ms = 0.0;
+                double total_weight = 0.0;
+                const double rem_budget = (max_sims <= 0 && cur_target_ms > 0.0) ? std::max(0.0, cur_target_ms - elapsed) : 1e9;
+                for (int s = 0; s < max_steps; ++s) {
+                    int cap_B = max_B;
+                    if (est_done < 880) {
+                        cap_B = std::min(max_B, std::max(32, (((est_done >> 2) + 40 + 31) & ~31)));
+                    }
+                    const double w_s = 0.38 + 0.62 * (double(cap_B) / double(max_B));
+                    const double est_s = full_step_ms * w_s;
+                    if (steps > 0 && max_sims <= 0 && cur_target_ms > 0.0 && pred_ms + est_s > rem_budget - 0.3) break;
+                    if (steps == 0 && loop_iters > 0 && max_sims <= 0 && cur_target_ms > 0.0 &&
+                        elapsed >= 0.65 * lim && elapsed + 0.85 * est_s > lim) break;
+                    step_caps[steps++] = cap_B;
+                    pred_ms += est_s;
+                    total_weight += w_s;
+                    est_done += cap_B;
+                }
+                if (steps == 0) break;
 
                 const auto ts0 = std::chrono::steady_clock::now();
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                for (int s = 0; s < steps; ++s) EncodeMctsStep(enc, spB, max_B);
+                for (int s = 0; s < steps; ++s) {
+                    MctsSelectParams sp_s = spB;
+                    sp_s.B_target = step_caps[s];
+                    EncodeMctsStep(enc, sp_s, step_caps[s]);
+                }
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
                 const double cb_ms = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
-                if (steps > 0) est_step_ms = 0.6 * est_step_ms + 0.4 * (cb_ms / double(steps));
+                ++loop_iters;
+                if (total_weight > 0.1) {
+                    double obs_full = std::clamp(cb_ms / total_weight, 0.25, 6.0);
+                    if (avg_step_ms > 0.2) obs_full = std::min(obs_full, 2.2 * avg_step_ms);
+                    full_step_ms = (loop_iters == 1 && avg_step_ms <= 0.2) ? obs_full : (0.65 * full_step_ms + 0.35 * obs_full);
+                    // Only update persistent cross-move estimate after warm startup (skip tiny max_sims warmup calls)
+                    if (max_sims == 0 || max_sims >= 256) {
+                        avg_step_ms = (avg_step_ms <= 0.2) ? obs_full : (0.80 * avg_step_ms + 0.20 * obs_full);
+                    }
+                }
 
                 if (ctrl->done_flag) break;
                 if (max_sims > 0 && ctrl->total_sims >= max_sims) break;
@@ -1385,11 +1702,11 @@ public:
                     const MctsRootSnap sn = ReadRootSnapCpu();
                     const int n1 = sn.top1_n, n2 = sn.top2_n;
                     const float q1 = sn.top1_q, q2 = sn.top2_q;
-                    if (elapsed >= min_ms && sn.root_n >= 1000) {
-                        const double rate = (sn.total_sims > 150 && elapsed > 2.0) ? (double(sn.total_sims) / elapsed) : 135.0;
+                    if (elapsed >= eff_min_ms && sn.root_n >= min_root_n) {
+                        const double rate = (sn.total_sims > 150 && elapsed > 2.0) ? (double(sn.total_sims) / elapsed) : 100.0;
                         const double rem_sims = rate * std::max(0.0, cur_target_ms - elapsed);
                         const bool uncatchable = (n2 == 0) || (double(n1) > double(n2) + 0.85 * rem_sims && q1 >= q2 - 0.015f);
-                        const bool decided = (elapsed >= min_ms + 4.0 && std::fabs(q1) > 0.90f && n1 >= 2 * std::max(1, n2));
+                        const bool decided = (elapsed >= eff_min_ms + 4.0 && std::fabs(q1) > 0.90f && n1 >= 2 * std::max(1, n2));
                         if (uncatchable || decided) {
                             if (time_bank_ms && elapsed < base_ms) {
                                 const double bank_cap = std::max(140.0, 1.20 * base_ms);
@@ -1400,8 +1717,10 @@ public:
                         }
                     }
                     if (elapsed >= cur_target_ms - 1.0) {
+                        const double close_ratio = tac_alert ? 0.30 : 0.42;
+                        const float  close_qgap  = tac_alert ? 0.005f : 0.015f;
                         const bool close_fight = (std::fabs(q1) < 0.72f) &&
-                                                 (double(n2) >= 0.42 * double(std::max(1, n1)) || q2 > q1 + 0.015f);
+                                                 (double(n2) >= close_ratio * double(std::max(1, n1)) || q2 > q1 + close_qgap);
                         const double min_ext = std::max(14.0, 0.12 * base_ms);
                         const double max_ext = std::max(35.0, 0.30 * base_ms);
                         if (close_fight && cur_target_ms < hard_cap_ms && time_bank_ms && *time_bank_ms >= min_ext) {
