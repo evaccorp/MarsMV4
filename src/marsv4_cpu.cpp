@@ -168,7 +168,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "eval") {
         const bool blk = !(turn_str == "W" || turn_str == "w" || turn_str == "white" || turn_str == "O");
-        Othello8State s = board_str.empty() ? Othello8State::Initial() : ParseBoard64(board_str, blk);
+        Othello8State s = ParseBoard64OrInitial(board_str, blk);
         float mar = 0.0f, logits[65]{};
         CpuV4Model::DumpTap tap{nullptr, nullptr, nullptr, nullptr, nullptr, &mar, logits};
         const auto t0 = std::chrono::steady_clock::now();
