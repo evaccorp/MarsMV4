@@ -1692,7 +1692,7 @@ int main(int argc, char** argv) {
         marsv4::cpu::CpuV4Model cm;
         cm.Load(ckpt);
         const bool blk = !(turn_str == "W" || turn_str == "w" || turn_str == "white" || turn_str == "O");
-        Othello8State s = board_str.empty() ? Othello8State::Initial() : ParseBoard64(board_str, blk);
+        Othello8State s = ParseBoard64OrInitial(board_str, blk);
         float mar = 0.0f, logits[65]{};
         marsv4::cpu::CpuV4Model::DumpTap tap{nullptr, nullptr, nullptr, nullptr, nullptr, &mar, logits};
         const auto t0 = std::chrono::steady_clock::now();
@@ -1936,7 +1936,7 @@ int main(int argc, char** argv) {
 
     if (mode == "eval") {
         const bool blk = !(turn_str == "W" || turn_str == "w" || turn_str == "white" || turn_str == "O");
-        Othello8State s = board_str.empty() ? Othello8State::Initial() : ParseBoard64(board_str, blk);
+        Othello8State s = ParseBoard64OrInitial(board_str, blk);
         (void)eng.Search(s, 32, 0.0, false);
         eng.ClearCache();
         auto r = eng.Search(s, max_sims, max_sims > 0 ? 0.0 : time_ms, false, use_lcb);

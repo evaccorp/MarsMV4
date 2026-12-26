@@ -224,6 +224,16 @@ static inline Othello8State ParseBoard64(const std::string& raw, bool black_to_m
     return st;
 }
 
+static inline Othello8State ParseBoard64OrInitial(const std::string& raw, bool black_to_move) {
+    if (!raw.empty()) return ParseBoard64(raw, black_to_move);
+    Othello8State state = Othello8State::Initial();
+    if (!black_to_move) {
+        std::swap(state.my, state.opp);
+        state.black_to_move = false;
+    }
+    return state;
+}
+
 static inline std::string FormatBoard64(const Othello8State& s) {
     const uint64_t blk = s.black_to_move ? s.my : s.opp;
     const uint64_t wht = s.black_to_move ? s.opp : s.my;
