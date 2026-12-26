@@ -484,7 +484,15 @@ struct Mp2sHybridOptimizer {
       double pol_f2 = 0.0;
       for (double v : U_pol) pol_f2 += v * v;
       const double pol_fnorm = std::sqrt(pol_f2);
-      if (pol_fnorm < 1e-12) continue;
+      const float wd_fac = sl.decay ? (1.0f - lr * wd) : 1.0f;
+      const auto decay_only = [&] {
+        if (wd_fac == 1.0f) return;
+        for (int i = 0; i < mn; ++i) P[sl.offset + i] *= wd_fac;
+      };
+      if (pol_fnorm < 1e-12) {
+        decay_only();
+        continue;
+      }
 
       // Unwhiten: U_MP = P4_L @ U_pol @ P4_R^T
       std::vector<double> U_mp(mn_sz);
@@ -502,13 +510,15 @@ struct Mp2sHybridOptimizer {
       double ump_f2 = 0.0;
       for (double v : U_mp) ump_f2 += v * v;
       const double ump_fnorm = std::sqrt(ump_f2);
-      if (ump_fnorm < 1e-12) continue;
+      if (ump_fnorm < 1e-12) {
+        decay_only();
+        continue;
+      }
 
       // Exact Eq. (34) Frobenius RMS Grafting (cancels AM-HM overheating identically!)
       // ||dW||_F = eta_mat * rms_mult * sqrt(max(m, n)) * ||NS_5(M_tilde)||_F
       //         ~= eta_mat * rms_mult * sqrt(m * n)  =>  per-element RMS ~= rms_mult * eta_mat!
       const double step_scale = eta_mat * rms_mult * std::sqrt(double(std::max(m, n))) * (pol_fnorm / ump_fnorm);
-      const float wd_fac = sl.decay ? (1.0f - lr * wd) : 1.0f;
       for (int i = 0; i < mn; ++i) {
         P[sl.offset + i] = P[sl.offset + i] * wd_fac - float(step_scale * U_mp[size_t(i)]);
       }
