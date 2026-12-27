@@ -1461,6 +1461,7 @@ static void PrintUsage() {
         "  ./marsv4_metal eval     [--board <64-char X/O/.>] [--turn B|W] [--movetime 50] [--ckpt weights/marsv4_champion.mars] [--cpu]\n"
         "  ./marsv4_metal selfplay [--games 2] [--movetime 50] [--ckpt weights/marsv4_champion.mars] [--cpu]\n"
         "  ./marsv4_metal test     [--cpu] [--full] [--ckpt weights/marsv4_champion.mars] [--probe data/othello8_val_probe_400.bin]\n"
+        "  ./marsv4_metal train    [--verify] [--opt mp2s|adamw] [--data data/eg_master_v4_clean_v4.egd4] [--epochs 150] [--out weights/retrained.mars]\n"
         "  ./marsv4_metal gtp      [--ckpt weights/marsv4_champion.mars] [--movetime 50] [--solver-empties 16] [--wdl-empties 23]\n");
 }
 
@@ -1620,11 +1621,17 @@ static bool RunDeterministicCpuTests(const std::string& ckpt_path, const std::st
 
 }  // namespace
 
+extern int marsv4_train_metal_main(int argc, char** argv);
+
 int main(int argc, char** argv) {
     std::string mode = "";
     int arg_start = 1;
     if (argc >= 2 && argv[1][0] != '-') { mode = argv[1]; arg_start = 2; }
     if (mode == "help" || mode == "-h" || mode == "--help" || argc < 2) { PrintUsage(); return 0; }
+    if (mode == "train") {
+        marsv4::cpu::InitHostGeoTables();
+        return marsv4_train_metal_main(argc - 1, argv + 1);
+    }
 
     std::string ckpt       = "weights/marsv4_champion.mars";
     std::string val_path   = "data/othello8_val_probe_400.bin";

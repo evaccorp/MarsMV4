@@ -1,2 +1,6 @@
 # OS metadata
 .DS_Store
+
+# Build intermediates
+*.o
+mac/marsv4_train_src.inc

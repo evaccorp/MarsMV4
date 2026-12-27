@@ -58,6 +58,18 @@ make -C mac
 
 # Benchmark Metal 3.1 forward throughput + unified-memory GPU-MCTS
 ./mac/marsv4_metal bench --movetime 50
+
+# Verify all 6 Metal training gates (L0, D4, 128-loop S^2, FP64 gradcheck, Q1.15, MP-2S)
+./mac/marsv4_metal train --verify
+
+# Train Mars v4 locally on Apple Silicon (Metal 3.1 + MPS SGEMM + MP-2S/WSD)
+./mac/marsv4_metal train \
+  --data data/eg_master_v4_clean_v4.egd4 \
+  --extra-val data/val_l22_clean.egd4 \
+  --probe data/othello8_val_probe_400.bin \
+  --opt mp2s \
+  --epochs 2 \
+  --out weights/smoke.mars
 ```
 
 ### CLI Commands
