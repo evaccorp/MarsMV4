@@ -1,6 +1,6 @@
 // =============================================================================
 // L2_Mars ("Mars"): Crystallised Peel + Untied V-Cycle Corner Subring
-//   + Option-A Saturating Pure-Spinor Legality Branch (32,106 params = 62.71 KB Q1.15!)
+//   + H4 Synthesis total: 32,666 params (derived 63.80 KiB Q1.15 / 31.90 KiB INT8; on-disk FP32 is 127.6 KiB)
 //   - 11 Exact Unprojected 64x64 Zero-Magic-Number UV/IR Operators (only exact powers of 2!)
 //   - +3 Pairwise-Disjoint 0-Param SWAR Matter-Screened Dynamical Gauge Links (d >= 2)
 //   - +2-Level Kadanoff Multigrid V-Cycle (64 -> 18 -> 64) with Untied Corner Subring V_rot_vc_cor[0..5]
@@ -25,6 +25,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -32,8 +34,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -43,6 +47,7 @@
 #include <dirent.h>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -96,6 +101,153 @@ constexpr int   kVcCorSlots = 6;     // Untied corner subring slots 0..5 (Q_in 0
 constexpr int   kNumSlots   = 17;    // 6 corner (3 inner + 3 outer!) + 4 edge + 4 diag + 3 center canonical slots
 constexpr int   kMaxH      = 32;
 constexpr int   kMaxD      = 96;
+constexpr int   kMaxK      = 16;     // Must match CudaV4Engine::max_K (GPU buffers sized for max_K+1)
+constexpr size_t kMaxDistillRecords = 50000000ull;
+constexpr size_t kMaxAzBinRecords   = 20000000ull;
+constexpr size_t kMaxTier1Records   = 1000000ull;
+
+static bool IsKnownSpecId(int id) {
+    return id == 0 || id == 1 || id == 2 || id == 3 || id == 4 || (id >= 12 && id <= 14);
+}
+static bool IsTrainingSpecId(int id) { return id >= 1 && id <= 4; }
+
+static bool FileExists(const std::string& path) {
+    if (path.empty()) return false;
+    std::ifstream f(path, std::ios::binary);
+    return f.good();
+}
+
+// Validates a comma-separated path list (matching the loaders' multi-file syntax).
+static bool CsvPathsExist(const std::string& paths, std::string* missing = nullptr) {
+    std::stringstream ss(paths);
+    std::string p;
+    bool any = false;
+    while (std::getline(ss, p, ',')) {
+        if (p.empty()) {
+            if (missing) *missing = "(empty path)";
+            return false;
+        }
+        any = true;
+        if (!FileExists(p)) {
+            if (missing) *missing = p;
+            return false;
+        }
+    }
+    if (!any) {
+        if (missing) *missing = "(no paths)";
+        return false;
+    }
+    return true;
+}
+
+static uint64_t CheckedFileSize(std::ifstream& f, const std::string& path) {
+    f.seekg(0, std::ios::end);
+    if (!f) throw std::runtime_error("Cannot determine size of " + path);
+    const std::streamoff sz = f.tellg();
+    if (sz < 0) throw std::runtime_error("Cannot determine size of " + path);
+    f.seekg(0, std::ios::beg);
+    if (!f) throw std::runtime_error("Cannot seek " + path);
+    return uint64_t(sz);
+}
+
+static void CheckFiniteVec(const std::vector<float>& v, const char* what) {
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (!std::isfinite(v[i])) {
+            throw std::runtime_error(std::string(what) + " contains non-finite value at index " +
+                                     std::to_string(i));
+        }
+    }
+}
+
+static bool AllFiniteF(const float* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) if (!std::isfinite(p[i])) return false;
+    return true;
+}
+static bool AllFiniteD(const double* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) if (!std::isfinite(p[i])) return false;
+    return true;
+}
+static bool AllFiniteFVec(const std::vector<float>& v) { return AllFiniteF(v.data(), v.size()); }
+
+static inline void AccMaxAbs(double& m, double v) {
+    if (!std::isfinite(v)) { m = std::numeric_limits<double>::infinity(); return; }
+    const double a = std::fabs(v);
+    if (a > m) m = a;
+}
+
+static long long ParseIntStrict(const char* s, const char* flag, long long lo, long long hi) {
+    if (!s || !*s) throw std::runtime_error(std::string("Missing integer value for ") + flag);
+    if (std::isspace(static_cast<unsigned char>(s[0])))
+        throw std::runtime_error(std::string("Leading whitespace not allowed for ") + flag);
+    errno = 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(s, &end, 10);
+    if (end == s || *end != '\0' || errno == ERANGE)
+        throw std::runtime_error(std::string("Invalid integer for ") + flag + ": " + s);
+    if (v < lo || v > hi)
+        throw std::runtime_error(std::string("Out-of-range value for ") + flag + ": " + s +
+                                 " (allowed " + std::to_string(lo) + ".." + std::to_string(hi) + ")");
+    return v;
+}
+
+static uint32_t ParseU32Strict(const char* s, const char* flag) {
+    if (!s || !*s) throw std::runtime_error(std::string("Missing integer value for ") + flag);
+    if (std::isspace(static_cast<unsigned char>(s[0])))
+        throw std::runtime_error(std::string("Leading whitespace not allowed for ") + flag);
+    if (s[0] == '-') throw std::runtime_error(std::string("Negative value for ") + flag + ": " + s);
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s, &end, 10);
+    if (end == s || *end != '\0' || errno == ERANGE || v > 0xFFFFFFFFull)
+        throw std::runtime_error(std::string("Invalid unsigned integer for ") + flag + ": " + s);
+    return uint32_t(v);
+}
+
+static float ParseFloatStrict(const char* s, const char* flag, double lo, double hi,
+                              bool lo_inclusive = true, bool hi_inclusive = true) {
+    if (!s || !*s) throw std::runtime_error(std::string("Missing numeric value for ") + flag);
+    if (std::isspace(static_cast<unsigned char>(s[0])))
+        throw std::runtime_error(std::string("Leading whitespace not allowed for ") + flag);
+    errno = 0;
+    char* end = nullptr;
+    const double v = std::strtod(s, &end);
+    if (end == s || *end != '\0' || errno == ERANGE || !std::isfinite(v))
+        throw std::runtime_error(std::string("Invalid finite number for ") + flag + ": " + s);
+    const bool lo_ok = lo_inclusive ? (v >= lo) : (v > lo);
+    const bool hi_ok = hi_inclusive ? (v <= hi) : (v < hi);
+    if (!lo_ok || !hi_ok)
+        throw std::runtime_error(std::string("Out-of-range value for ") + flag + ": " + s);
+    return float(v);
+}
+
+// Portable deterministic splitmix64-based RNG + unbiased Fisher-Yates shuffle.
+// Avoids implementation-defined std::shuffle/uniform_int_distribution behavior across standard libraries.
+struct DetRng {
+    uint64_t state;
+    explicit DetRng(uint64_t seed) : state(seed) {}
+    uint64_t next() {
+        state += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    uint32_t below(uint32_t n) {
+        if (n <= 1u) return 0u;
+        const uint64_t range = 0x100000000ULL;
+        const uint64_t limit = range - (range % uint64_t(n));
+        uint64_t r;
+        do { r = next() & 0xFFFFFFFFULL; } while (r >= limit);
+        return uint32_t(r % uint64_t(n));
+    }
+};
+
+static void DeterministicShuffle(std::vector<int>& v, DetRng& rng) {
+    for (size_t i = v.size(); i > 1; --i) {
+        const size_t j = size_t(rng.below(uint32_t(i)));
+        std::swap(v[i - 1], v[j]);
+    }
+}
 
 // Device & Host Geometry + Unprojected 64x64 Analytical PDE Basis + Kadanoff Region Tables
 // (__device__ L1-cached -> ZERO 32-way constant-cache serialization across V-Cycle/Kadanoff/Policy!)
@@ -723,6 +875,8 @@ struct V4Spec {
     std::vector<Span> spans;
 
     static V4Spec Build(int id) {
+        if (!IsKnownSpecId(id))
+            throw std::runtime_error("Unknown V4 spec id " + std::to_string(id));
         V4Spec s;
         s.id = id;
         if (id == 0) {
@@ -764,7 +918,7 @@ struct V4Spec {
             s.pol_ctx_mode = 2; s.val_mode = 2; s.R_v = 6; s.R_m = 6; s.pol_hid = 20;
             s.R_pb = 28; s.R_pfg = 1; s.K1 = 3; s.K2 = 6;
         } else if (id == 4) {
-            // H4 Synthesis (32,666p = 63.80 KB Q1.15): H2 fast d_hid=48 + Km=4 full m_E_macro + H3 mean+std + H1 decoupled V_val(4)/V_mar(2) + H2 val-only 1D FiLM-SiLU + H3 4-type g_dual + H2 u_val!
+            // H4 Synthesis (32,666p; derived 63.80 KiB Q1.15): H2 fast d_hid=48 + Km=4 full m_E_macro + H3 mean+std + H1 decoupled V_val(4)/V_mar(2) + H2 val-only 1D FiLM-SiLU + H3 4-type g_dual + H2 u_val!
             s.name = "L2_MarsV4_H4_Synthesis";
             s.H = 24; s.R_e = kAnaOps; s.R_o = 2; s.R_ax = 16; s.d_hid = 48;
             s.Km = 4; s.R_ax_m = 12; s.d_hid_m = 32; s.emacro_rank = 0;
@@ -1068,28 +1222,79 @@ struct V4Spec {
     }
 };
 
-static void SaveV4Ckpt(const std::string& path, const V4Spec& sp, const std::vector<float>& P) {
-    std::ofstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("Cannot save " + path);
-    const uint32_t meta = 11u | (uint32_t(sp.K1 & 0xFF) << 8) | (uint32_t(sp.K2 & 0xFF) << 16) | (uint32_t(sp.Km & 0xFF) << 24);
-    uint32_t hdr[4] = {0x474D4F4Cu, uint32_t(sp.id), uint32_t(sp.total_params), meta};  // "LOMG" v11 (Mars v4 H1/H2/H3!)
-    f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
-    f.write(reinterpret_cast<const char*>(P.data()), std::streamsize(P.size() * 4));
+static void ValidateV4SpecForUse(const V4Spec& sp, const std::string& where) {
+    if (!IsKnownSpecId(sp.id)) throw std::runtime_error("Unknown spec id in " + where);
+    if (sp.K1 < 1 || sp.K1 > kMaxK)
+        throw std::runtime_error("Invalid K1=" + std::to_string(sp.K1) + " in " + where +
+                                 " (expected 1.." + std::to_string(kMaxK) + ")");
+    if (sp.K2 < 1 || sp.K2 > kMaxK)
+        throw std::runtime_error("Invalid K2=" + std::to_string(sp.K2) + " in " + where +
+                                 " (expected 1.." + std::to_string(kMaxK) + ")");
+    if (sp.K1 + sp.K2 > kMaxK)
+        throw std::runtime_error("Invalid K1+K2=" + std::to_string(sp.K1 + sp.K2) + " in " + where +
+                                 " (must be <= " + std::to_string(kMaxK) + ")");
+    if (sp.Km < 1 || sp.Km > kMaxKm)
+        throw std::runtime_error("Invalid Km=" + std::to_string(sp.Km) + " in " + where +
+                                 " (expected 1.." + std::to_string(kMaxKm) + ")");
+    if (sp.total_params <= 0) throw std::runtime_error("Invalid total_params in " + where);
 }
 
-static V4Spec LoadV4Ckpt(const std::string& path, std::vector<float>& P) {
+static void SaveV4Ckpt(const std::string& path, const V4Spec& sp, const std::vector<float>& P) {
+    if (path.empty()) throw std::runtime_error("Empty checkpoint path");
+    if (!IsTrainingSpecId(sp.id))
+        throw std::runtime_error("Refusing to save non-training spec id " + std::to_string(sp.id) + " to " + path);
+    ValidateV4SpecForUse(sp, path);
+    if (int(P.size()) != sp.total_params)
+        throw std::runtime_error("Parameter count mismatch while saving " + path + ": got " +
+                                 std::to_string(P.size()) + ", expected " + std::to_string(sp.total_params));
+    CheckFiniteVec(P, "Checkpoint parameters");
+
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) throw std::runtime_error("Cannot save " + path);
+    const uint32_t meta = 11u | (uint32_t(sp.K1) << 8) | (uint32_t(sp.K2) << 16) | (uint32_t(sp.Km) << 24);
+    uint32_t hdr[4] = {0x474D4F4Cu, uint32_t(sp.id), uint32_t(sp.total_params), meta};  // "LOMG" v11 (Mars v4 H1/H2/H3/H4!)
+    f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    if (!f) throw std::runtime_error("Write failed (header) for " + path);
+    f.write(reinterpret_cast<const char*>(P.data()), std::streamsize(P.size() * 4));
+    if (!f) throw std::runtime_error("Write failed (params) for " + path);
+    f.flush();
+    if (!f) throw std::runtime_error("Flush failed for " + path);
+    f.close();
+    if (f.fail()) throw std::runtime_error("Close failed for " + path);
+}
+
+static V4Spec LoadV4Ckpt(const std::string& path, std::vector<float>& P, bool allow_tiny = false) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("Cannot load " + path);
+    const uint64_t fsz = CheckedFileSize(f, path);
+    if (fsz < 16) throw std::runtime_error("Truncated LOMG header: " + path);
     uint32_t hdr[4]{};
     f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-    if (hdr[0] != 0x474D4F4Cu || (hdr[3] & 0xFFu) != 11u) throw std::runtime_error("Bad LOMG v11 (Mars v4) magic/ver: " + path);
-    V4Spec sp = V4Spec::Build(int(hdr[1]));
-    if ((hdr[3] >> 8) & 0xFFu) sp.K1 = int((hdr[3] >> 8) & 0xFFu);
-    if ((hdr[3] >> 16) & 0xFFu) sp.K2 = int((hdr[3] >> 16) & 0xFFu);
-    if ((hdr[3] >> 24) & 0xFFu) sp.Km = int((hdr[3] >> 24) & 0xFFu);
-    if (int(hdr[2]) != sp.total_params) throw std::runtime_error("Param mismatch: " + path);
+    if (f.gcount() != std::streamsize(sizeof(hdr)) || f.fail())
+        throw std::runtime_error("Short read of LOMG header: " + path);
+    if (hdr[0] != 0x474D4F4Cu || (hdr[3] & 0xFFu) != 11u)
+        throw std::runtime_error("Bad LOMG v11 (Mars v4) magic/ver: " + path);
+    const int id = int(hdr[1]);
+    if (!IsKnownSpecId(id) || (!allow_tiny && !IsTrainingSpecId(id)))
+        throw std::runtime_error("Unsupported spec id " + std::to_string(id) + " in " + path);
+    V4Spec sp = V4Spec::Build(id);
+    // Header K fields are authoritative (no silent fallback to spec defaults on zero).
+    sp.K1 = int((hdr[3] >> 8) & 0xFFu);
+    sp.K2 = int((hdr[3] >> 16) & 0xFFu);
+    sp.Km = int((hdr[3] >> 24) & 0xFFu);
+    ValidateV4SpecForUse(sp, path);
+    if (hdr[2] != uint32_t(sp.total_params))
+        throw std::runtime_error("Param count mismatch in " + path + ": header=" + std::to_string(hdr[2]) +
+                                 ", spec=" + std::to_string(sp.total_params));
+    const uint64_t expect = 16ull + uint64_t(sp.total_params) * 4ull;
+    if (fsz != expect)
+        throw std::runtime_error("Checkpoint size mismatch in " + path + ": got " + std::to_string(fsz) +
+                                 " bytes, expected " + std::to_string(expect));
     P.resize(size_t(sp.total_params));
     f.read(reinterpret_cast<char*>(P.data()), std::streamsize(P.size() * 4));
+    if (f.gcount() != std::streamsize(P.size() * 4) || f.fail())
+        throw std::runtime_error("Short read of checkpoint parameters: " + path);
+    CheckFiniteVec(P, "Checkpoint parameters");
     return sp;
 }
 
@@ -4856,7 +5061,7 @@ __global__ void k_v4_pol_bwd(const float* S, const float* pself, const float* M_
                              const float* b_p1, const float* W_pfg,
                              const float* W_p2, const float* b_p2, const float* w_pass, const float* b_pass,
                              const float* w_leg, const float* c_leg, const float* a_leg,
-                             const float* target_pi, const float* legal_m, const float* pol_w,
+                             const float* target_pi, const float* legal_m, const float* policy_mask, const float* pol_w,
                              float lam_leg, int B,
                              float* d_pol_gu_out, float* g_S_add, float* g_M_raw_add, float* g_M_fin_add, float* g_M_glb_add,
                              float* g_u_val_out,
@@ -5014,16 +5219,36 @@ __global__ void k_v4_pol_bwd(const float* S, const float* pself, const float* M_
             for (int d = 0; d < D; ++d) plg += w_pass[d] * mg[d];
             s_lg[64] = plg;
 
-            float mx = s_lg[0]; for (int j = 1; j < 65; ++j) mx = fmaxf(mx, s_lg[j]);
-            float sm = 0.0f, ex[65];
-            for (int j = 0; j < 65; ++j) { ex[j] = expf(s_lg[j] - mx); sm += ex[j]; }
-            const float lse = mx + logf(sm), inv_sm = 1.0f / sm;
             const float *tpi = target_pi + b * 65, *lm = legal_m + b * 65;
+            const float* pm = policy_mask ? (policy_mask + b * 65) : nullptr;
+            // Policy softmax partition excludes masked-unlabeled legal moves (and pass unless allowed).
+            bool allow[65];
+            int allowed_count = 0;
+            for (int j = 0; j < 65; ++j) {
+                allow[j] = (pm == nullptr) || (pm[j] >= 0.5f);
+                if (allow[j]) ++allowed_count;
+            }
+            if (allowed_count == 0) {
+                for (int j = 0; j < 65; ++j) allow[j] = true;
+            }
+            float mx = -1e30f;
+            for (int j = 0; j < 65; ++j) if (allow[j] && s_lg[j] > mx) mx = s_lg[j];
+            float sm = 0.0f, ex[65];
+            for (int j = 0; j < 65; ++j) {
+                ex[j] = allow[j] ? expf(s_lg[j] - mx) : 0.0f;
+                sm += ex[j];
+            }
+            const float lse = mx + logf(sm), inv_sm = 1.0f / sm;
             const float pw = pol_w ? pol_w[b] : 1.0f;
             const float invB = 1.0f / float(B);
             // CRITICAL H2 Fix: Pure KL on combined logits + BCE ONLY on z_leg (NO bce_lg hijack of b_p2/W_p2!)
+            // Masked logits have zero probability in the partition and zero gradient.
             float kl = 0.0f;
             for (int j = 0; j < 65; ++j) {
+                if (!allow[j]) {
+                    s_glg[j] = 0.0f;
+                    continue;
+                }
                 const float prob = ex[j] * inv_sm, pi = tpi[j];
                 if (pi > 1e-12f) kl += pi * (logf(pi) - (s_lg[j] - lse));
                 s_glg[j] = invB * pw * (prob - pi);
@@ -5267,10 +5492,11 @@ class CudaV4Engine {
 public:
     struct FbGraphKey {
         int B = -1, K1 = -1, K2 = -1;
-        bool has_pw = false, has_mw = false, has_vw = false;
+        bool has_pw = false, has_mw = false, has_vw = false, has_pmask = false;
         float lam_leg = 0.0f, lam_val = 0.0f, lam_mar = 0.0f;
         bool operator==(const FbGraphKey& o) const {
-            return B == o.B && K1 == o.K1 && K2 == o.K2 && has_pw == o.has_pw && has_mw == o.has_mw && has_vw == o.has_vw &&
+            return B == o.B && K1 == o.K1 && K2 == o.K2 && has_pw == o.has_pw && has_mw == o.has_mw &&
+                   has_vw == o.has_vw && has_pmask == o.has_pmask &&
                    lam_leg == o.lam_leg && lam_val == o.lam_val && lam_mar == o.lam_mar;
         }
     };
@@ -5287,7 +5513,7 @@ public:
     // Pinned host staging buffers for zero-stall async H2D/D2H inside CUDA Graph!
     uint8_t *h_stg_boards = nullptr;
     float *h_stg_tpi = nullptr, *h_stg_lm = nullptr, *h_stg_tv = nullptr, *h_stg_tm = nullptr;
-    float *h_stg_pw = nullptr, *h_stg_mw = nullptr, *h_stg_vw = nullptr, *h_stg_loss = nullptr;
+    float *h_stg_pw = nullptr, *h_stg_mw = nullptr, *h_stg_vw = nullptr, *h_stg_pmask = nullptr, *h_stg_loss = nullptr;
 
     float *d_P = nullptr, *d_G = nullptr, *d_M = nullptr, *d_V = nullptr;
     float *d_lr_mult = nullptr, *d_P_anchor = nullptr;
@@ -5301,7 +5527,7 @@ public:
     float4 *d_Shm = nullptr, *d_Shm_mid = nullptr, *d_Shm_vc = nullptr, *d_Bhm_vc = nullptr, *d_Bhm_attn = nullptr, *d_gShm_mid = nullptr, *d_gShm_in = nullptr;
     ReactTcWeights *d_rtc = nullptr;
     bool use_tc_react = false;
-    float *d_tpi = nullptr, *d_lm = nullptr, *d_tv = nullptr, *d_tm = nullptr, *d_pw = nullptr, *d_mw = nullptr, *d_vw = nullptr;
+    float *d_tpi = nullptr, *d_lm = nullptr, *d_pmask = nullptr, *d_tv = nullptr, *d_tm = nullptr, *d_pw = nullptr, *d_mw = nullptr, *d_vw = nullptr;
     float *d_loss = nullptr, *d_gsq = nullptr, *d_logits = nullptr, *d_val = nullptr, *d_mar = nullptr;
     float *d_mqk[kStages]{}, *d_gmqk[kStages]{};
     float *d_eorb[kStages]{}, *d_georb[kStages]{}, *d_efull[kStages]{}, *d_gefull[kStages]{};
@@ -5346,6 +5572,7 @@ public:
         CUDA_CHECK(cudaMallocHost(&h_stg_pw,     size_t(max_B) * 4));
         CUDA_CHECK(cudaMallocHost(&h_stg_mw,     size_t(max_B) * 4));
         CUDA_CHECK(cudaMallocHost(&h_stg_vw,     size_t(max_B) * 4));
+        CUDA_CHECK(cudaMallocHost(&h_stg_pmask,  size_t(max_B) * 65 * 4));
         CUDA_CHECK(cudaMallocHost(&h_stg_loss,   20));
         // Unlock 100 KB SMEM carveout on RTX 4090 (sm_89) for 3 blocks/SM in attn_bwd_mp & 2 blocks/SM in react_llg_bwd_tc!
         cudaFuncSetAttribute(k_v4_attn_bwd,         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -5382,6 +5609,7 @@ public:
         CUDA_CHECK(cudaMalloc(&d_rtc,      kStages * sizeof(ReactTcWeights)));
         CUDA_CHECK(cudaMalloc(&d_tpi,      size_t(max_B) * 65 * 4));
         CUDA_CHECK(cudaMalloc(&d_lm,       size_t(max_B) * 65 * 4));
+        CUDA_CHECK(cudaMalloc(&d_pmask,    size_t(max_B) * 65 * 4));
         CUDA_CHECK(cudaMalloc(&d_tv,       size_t(max_B) * 4));
         CUDA_CHECK(cudaMalloc(&d_tm,       size_t(max_B) * 4));
         CUDA_CHECK(cudaMalloc(&d_pw,       size_t(max_B) * 4));
@@ -5478,11 +5706,11 @@ public:
         if (fb_exec) cudaGraphExecDestroy(fb_exec);
         if (stream) { cudaStreamSynchronize(stream); cudaStreamDestroy(stream); }
         auto fh = [](void* p) { if (p) cudaFreeHost(p); };
-        fh(h_stg_boards); fh(h_stg_tpi); fh(h_stg_lm); fh(h_stg_tv); fh(h_stg_tm); fh(h_stg_pw); fh(h_stg_mw); fh(h_stg_vw); fh(h_stg_loss);
+        fh(h_stg_boards); fh(h_stg_tpi); fh(h_stg_lm); fh(h_stg_tv); fh(h_stg_tm); fh(h_stg_pw); fh(h_stg_mw); fh(h_stg_vw); fh(h_stg_pmask); fh(h_stg_loss);
         auto f = [](void* p) { if (p) cudaFree(p); };
         f(d_P); f(d_G); f(d_M); f(d_V); f(d_lr_mult); f(d_P_anchor); f(d_decay); f(d_boards); f(d_ded_tile); f(d_ded_feat); f(d_phi); f(d_gauge); f(d_leg_my); f(d_leg_opp); f(d_gcode); f(d_pself); f(d_pol_gu);
         f(d_Shm); f(d_Shm_mid); f(d_Shm_vc); f(d_Bhm_vc); f(d_Bhm_attn); f(d_gShm_mid); f(d_gShm_in); f(d_rtc);
-        f(d_tpi); f(d_lm); f(d_tv); f(d_tm); f(d_pw); f(d_mw); f(d_vw); f(d_loss); f(d_gsq); f(d_logits); f(d_val); f(d_mar);
+        f(d_tpi); f(d_lm); f(d_pmask); f(d_tv); f(d_tm); f(d_pw); f(d_mw); f(d_vw); f(d_loss); f(d_gsq); f(d_logits); f(d_val); f(d_mar);
         for (int st = 0; st < kStages; ++st) {
             f(d_mqk[st]); f(d_gmqk[st]);
             f(d_eorb[st]); f(d_georb[st]);
@@ -5542,6 +5770,12 @@ public:
     }
 
     void EnqueueForward(const uint8_t* pinned_boards, int B, int K1, int K2, bool save_all) {
+        if (B <= 0 || B > max_B)
+            throw std::runtime_error("CudaV4Engine::EnqueueForward invalid B=" + std::to_string(B) +
+                                     " (max_B=" + std::to_string(max_B) + ")");
+        if (K1 <= 0 || K2 <= 0 || K1 + K2 > max_K)
+            throw std::runtime_error("CudaV4Engine::EnqueueForward invalid K1+K2=" +
+                                     std::to_string(K1 + K2) + " (max_K=" + std::to_string(max_K) + ")");
         CUDA_CHECK(cudaMemcpyAsync(d_boards, pinned_boards, size_t(B) * 64, cudaMemcpyHostToDevice, stream));
         const int M = B * 64, Ktot = K1 + K2;
         const size_t s_s   = size_t(max_B) * 64 * sp.D;
@@ -5727,6 +5961,12 @@ public:
     }
 
     void Forward(const uint8_t* h_boards, int B, int K1, int K2, bool save_all) {
+        if (B <= 0 || B > max_B)
+            throw std::runtime_error("CudaV4Engine::Forward invalid B=" + std::to_string(B) +
+                                     " (max_B=" + std::to_string(max_B) + ")");
+        if (K1 <= 0 || K2 <= 0 || K1 + K2 > max_K)
+            throw std::runtime_error("CudaV4Engine::Forward invalid K1+K2=" +
+                                     std::to_string(K1 + K2) + " (max_K=" + std::to_string(max_K) + ")");
         std::memcpy(h_stg_boards, h_boards, size_t(B) * 64);
         EnqueueForward(h_stg_boards, B, K1, K2, save_all);
     }
@@ -5736,6 +5976,7 @@ public:
         EnqueueForward(h_stg_boards, B, K1, K2, /*save_all=*/true);
         CUDA_CHECK(cudaMemcpyAsync(d_tpi, h_stg_tpi, size_t(B) * 65 * 4, cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_lm,  h_stg_lm,  size_t(B) * 65 * 4, cudaMemcpyHostToDevice, stream));
+        if (key.has_pmask) CUDA_CHECK(cudaMemcpyAsync(d_pmask, h_stg_pmask, size_t(B) * 65 * 4, cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_tv,  h_stg_tv,  size_t(B) * 4,      cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_tm,  h_stg_tm,  size_t(B) * 4,      cudaMemcpyHostToDevice, stream));
         if (key.has_pw) CUDA_CHECK(cudaMemcpyAsync(d_pw, h_stg_pw, size_t(B) * 4, cudaMemcpyHostToDevice, stream));
@@ -5795,7 +6036,7 @@ public:
             d_P + sp.off_bp1, d_W_pfg,
             d_P + sp.off_wp2, d_P + sp.off_bp2, d_P + sp.off_wpass, d_P + sp.off_bpass,
             d_P + sp.off_wleg, d_P + sp.off_cleg, d_P + sp.off_aleg,
-            d_tpi, d_lm, key.has_pw ? d_pw : nullptr, key.lam_leg, B,
+            d_tpi, d_lm, key.has_pmask ? d_pmask : nullptr, key.has_pw ? d_pw : nullptr, key.lam_leg, B,
             d_pol_gu, d_gS_cur, d_gM_reg, d_m_gS_cur, d_gM_glb,
             has_uval ? d_gu_val : nullptr,
             d_gW_pqin, d_gW_pqout, d_gW_pe, d_gW_pdc,
@@ -6034,7 +6275,14 @@ public:
     std::array<float, 5> ForwardBackward(const uint8_t* h_boards, const float* h_tpi, const float* h_lm,
                                          const float* h_tv, const float* h_tm, int B, int K1, int K2,
                                          float lam_leg = 0.10f, float lam_val = 1.5f, float lam_mar = 0.6f,
-                                         const float* h_pw = nullptr, const float* h_mw = nullptr, const float* h_vw = nullptr) {
+                                         const float* h_pw = nullptr, const float* h_mw = nullptr, const float* h_vw = nullptr,
+                                         const float* h_policy_mask = nullptr) {
+        if (B <= 0 || B > max_B)
+            throw std::runtime_error("CudaV4Engine::ForwardBackward invalid B=" + std::to_string(B) +
+                                     " (max_B=" + std::to_string(max_B) + ")");
+        if (K1 <= 0 || K2 <= 0 || K1 + K2 > max_K)
+            throw std::runtime_error("CudaV4Engine::ForwardBackward invalid K1+K2=" +
+                                     std::to_string(K1 + K2) + " (max_K=" + std::to_string(max_K) + ")");
         std::memcpy(h_stg_boards, h_boards, size_t(B) * 64);
         std::memcpy(h_stg_tpi,    h_tpi,    size_t(B) * 65 * 4);
         std::memcpy(h_stg_lm,     h_lm,     size_t(B) * 65 * 4);
@@ -6043,8 +6291,10 @@ public:
         if (h_pw) std::memcpy(h_stg_pw, h_pw, size_t(B) * 4);
         if (h_mw) std::memcpy(h_stg_mw, h_mw, size_t(B) * 4);
         if (h_vw) std::memcpy(h_stg_vw, h_vw, size_t(B) * 4);
+        if (h_policy_mask) std::memcpy(h_stg_pmask, h_policy_mask, size_t(B) * 65 * 4);
 
-        const FbGraphKey key{B, K1, K2, h_pw != nullptr, h_mw != nullptr, h_vw != nullptr, lam_leg, lam_val, lam_mar};
+        const FbGraphKey key{B, K1, K2, h_pw != nullptr, h_mw != nullptr, h_vw != nullptr,
+                             h_policy_mask != nullptr, lam_leg, lam_val, lam_mar};
         if (use_mp && fb_graph_ready && key == fb_key) {
             CUDA_CHECK(cudaGraphLaunch(fb_exec, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -6091,6 +6341,11 @@ public:
     }
 
     void EvalBatch(const uint8_t* h_boards, int B, int K1, int K2, float* h_logits, float* h_val, float* h_mar = nullptr) {
+        if (B < 0)
+            throw std::runtime_error("CudaV4Engine::EvalBatch invalid B=" + std::to_string(B));
+        if (K1 <= 0 || K2 <= 0 || K1 + K2 > max_K)
+            throw std::runtime_error("CudaV4Engine::EvalBatch invalid K1+K2=" +
+                                     std::to_string(K1 + K2) + " (max_K=" + std::to_string(max_K) + ")");
         for (int off = 0; off < B; off += max_B) {
             const int ch = std::min(max_B, B - off);
             Forward(h_boards + off * 64, ch, K1, K2, false);
@@ -6103,7 +6358,7 @@ public:
 };
 
 // =============================================================================
-// Exact FP64 Reference + Bit-Accurate Q1.15 Simulator (Gradcheck, D4, Parity!)
+// Exact FP64 Reference + FP64 Q1.15 Simulator (Gradcheck, D4, Parity; simulated, not bit-accurate hardware)
 // =============================================================================
 static inline double Sig64(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 static inline double Sp64(double x)  { return (x > 20.0) ? x : std::log1p(std::exp(x)); }
@@ -6288,7 +6543,9 @@ static double ForwardLossFp64V4(const V4Spec& sp, const std::vector<double>& P, 
                                 const double* tpi, const double* lm, double tv, double tm,
                                 double lam_leg, double lam_val, double lam_mar,
                                 double* out_lg, double* out_v, double* out_m,
-                                bool q15_mode = false, double* max_norm_err = nullptr) {
+                                bool q15_mode = false, double* max_norm_err = nullptr,
+                                double pw = 1.0, double mw = 1.0, double vw = 1.0,
+                                bool quantize_weights = true) {
     const int H = sp.H, D = sp.D, Ktot = K1 + K2;
     auto q15 = [&](double x) -> double {
         if (!q15_mode) return x;
@@ -6303,7 +6560,9 @@ static double ForwardLossFp64V4(const V4Spec& sp, const std::vector<double>& P, 
     };
 
     std::vector<double> Pw = P;
-    if (q15_mode) {
+    // Skip weight quantization when the caller already supplied INT8-quantized weights
+    // (states/features must still go through the q15_mode path below).
+    if (q15_mode && quantize_weights) {
         for (const auto& span : sp.spans) {
             double amax = 1e-6;
             for (int i = 0; i < span.sz; ++i) amax = std::max(amax, std::fabs(Pw[span.off + i]));
@@ -6445,7 +6704,7 @@ static double ForwardLossFp64V4(const V4Spec& sp, const std::vector<double>& P, 
                 Scur[i*D + h*3 + 0] = so[0]; Scur[i*D + h*3 + 1] = so[1]; Scur[i*D + h*3 + 2] = so[2];
             }
         }
-        // Exact 2-Level Kadanoff Multigrid V-Cycle (FP64 & Bit-Accurate Q1.15 reference!)
+        // Exact 2-Level Kadanoff Multigrid V-Cycle (FP64 & FP64 Q1.15 simulated reference)
         if (k == K1 - 1 && K1 > 0 && K2 > 0) {
             std::vector<double> M_vc(size_t(kVcNodes) * D, 0.0);
             for (int h = 0; h < H; ++h) {
@@ -6857,7 +7116,10 @@ static double ForwardLossFp64V4(const V4Spec& sp, const std::vector<double>& P, 
         bce_z += ((z > 0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z))) - lm[j] * z;
     }
     const double bce = bce_z / 64.0;
-    return kl + lam_leg * bce + lam_val * (val - tv) * (val - tv) + lam_mar * (mar - tm) * (mar - tm);
+    // Mirrors the GPU training loss: pw scales policy KL only, vw scales value MSE,
+    // mw scales disc-margin MSE; the legality BCE is controlled by lam_leg.
+    return pw * kl + lam_leg * bce + lam_val * vw * (val - tv) * (val - tv) +
+           lam_mar * mw * (mar - tm) * (mar - tm);
 }
 
 // =============================================================================
@@ -7419,7 +7681,7 @@ struct CpuV4Model {
 
     void Load(const std::string& path) {
         std::vector<float> params;
-        V4Spec spec = LoadV4Ckpt(path, params);
+        V4Spec spec = LoadV4Ckpt(path, params, true);  // CPU eval supports tiny specs too
         InitFromSpecParams(spec, params);
     }
 
@@ -7976,18 +8238,59 @@ struct CpuV4Model {
 };
 
 // =============================================================================
-// Egaroucid L12 Multi-Move Distillation Record (exact 84 bytes/board!)
+// Egaroucid Multi-Move Distillation Record (exact 88 bytes/board!)
+//   move_score[sq] = -128 means ILLEGAL OR UNLABELED; use the legal bitboard to
+//   distinguish (for legal squares, -128..-121 are unlabeled; values > -120 are
+//   labels in [-64..+64]). best_score is the max over labeled legal moves.
 // =============================================================================
 struct DistillSampleV4 {
     uint64_t my, opp;
-    int8_t   move_score[64];  // -128 = illegal; else exact Egaroucid disc diff [-64..+64]
-    int8_t   best_score;      // max over legal moves [-64..+64]
+    int8_t   move_score[64];  // -128 = illegal or unlabeled; else exact Egaroucid disc diff [-64..+64]
+    int8_t   best_score;      // max over labeled legal moves [-64..+64]
     uint8_t  best_sq;
     uint8_t  empty_cnt;
     uint8_t  src_tag;
     uint8_t  pad[4];
 };
 static_assert(sizeof(DistillSampleV4) == 88, "DistillSampleV4 size mismatch");
+
+static void ValidateDistillRecord(const DistillSampleV4& sm, const std::string& path, size_t idx) {
+    const auto fail = [&](const std::string& why) {
+        throw std::runtime_error("Malformed EGD4 record " + std::to_string(idx) + " in " + path + ": " + why);
+    };
+    if ((sm.my & sm.opp) != 0ULL) fail("overlapping my/opp bitboards");
+    const int obst = __builtin_popcountll(sm.my | sm.opp);
+    if (int(sm.empty_cnt) != 64 - obst)
+        fail("empty_cnt=" + std::to_string(int(sm.empty_cnt)) + " expected " + std::to_string(64 - obst));
+    if (sm.pad[0] || sm.pad[1] || sm.pad[2] || sm.pad[3]) fail("non-zero reserved pad");
+    const uint64_t leg = LegalMovesBitboard(sm.my, sm.opp);
+    if (leg) {
+        if (sm.best_sq >= 64 || !(leg & (1ULL << sm.best_sq)))
+            fail("best_sq is not a legal move");
+        int labeled = 0, max_label = -129;
+        for (int sq = 0; sq < 64; ++sq) {
+            const int ms = int(sm.move_score[size_t(sq)]);
+            const bool is_legal = ((leg >> sq) & 1ULL) != 0;
+            if (!is_legal) {
+                if (ms != -128) fail("non-illegal sentinel score on illegal square " + std::to_string(sq));
+                continue;
+            }
+            // Legal scores are either the unlabeled sentinel (-128) or a real disc diff in [-64,64].
+            if (ms != -128 && (ms < -64 || ms > 64))
+                fail("move_score out of range on square " + std::to_string(sq));
+            if (ms > -120) { ++labeled; max_label = std::max(max_label, ms); }
+        }
+        if (labeled == 0) fail("no labeled legal move");
+        if (int(sm.best_score) != max_label)
+            fail("best_score=" + std::to_string(int(sm.best_score)) + " does not match labeled max " +
+                 std::to_string(max_label));
+        if (int(sm.move_score[size_t(sm.best_sq)]) != int(sm.best_score))
+            fail("best_sq score does not equal best_score");
+    } else {
+        // Terminal records have no meaningful move_score/best_score value target here; reject clearly.
+        fail("terminal records (no legal moves) are not supported");
+    }
+}
 
 static std::vector<DistillSampleV4> LoadDistillV4(const std::string& paths) {
     std::vector<DistillSampleV4> out;
@@ -7997,14 +8300,69 @@ static std::vector<DistillSampleV4> LoadDistillV4(const std::string& paths) {
         if (path.empty()) continue;
         std::ifstream f(path, std::ios::binary);
         if (!f) throw std::runtime_error("Cannot open distill file " + path);
-        uint32_t hdr[4]{}; f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-        if (hdr[0] != 0x34444745u || hdr[3] != sizeof(DistillSampleV4))
-            throw std::runtime_error("Bad EGD4 header: " + path);
+        const uint64_t fsz = CheckedFileSize(f, path);
+        if (fsz < 16) throw std::runtime_error("Truncated EGD4 header: " + path);
+        uint32_t hdr[4]{};
+        f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        if (f.gcount() != std::streamsize(sizeof(hdr)) || f.fail())
+            throw std::runtime_error("Short read of EGD4 header: " + path);
+        if (hdr[0] != 0x34444745u)
+            throw std::runtime_error("Bad EGD4 magic: " + path);
+        // hdr[1] is the EGD4 version/teacher tag (observed 1 and 22); reject zero/unknown huge tags.
+        if (hdr[1] < 1u || hdr[1] > 255u)
+            throw std::runtime_error("Unsupported EGD4 version/tag " + std::to_string(hdr[1]) + ": " + path);
+        if (hdr[3] != uint32_t(sizeof(DistillSampleV4)))
+            throw std::runtime_error("Bad EGD4 record size " + std::to_string(hdr[3]) + ": " + path);
+        const size_t count = hdr[2];
+        if (count == 0 || count > kMaxDistillRecords)
+            throw std::runtime_error("EGD4 record count out of bounds: " + path);
+        if (out.size() > kMaxDistillRecords || count > kMaxDistillRecords - out.size())
+            throw std::runtime_error("Combined EGD4 record count exceeds limit: " + path);
+        const uint64_t expect = 16ull + uint64_t(count) * uint64_t(sizeof(DistillSampleV4));
+        if (fsz != expect)
+            throw std::runtime_error("EGD4 file size mismatch in " + path + ": got " + std::to_string(fsz) +
+                                     " bytes, expected " + std::to_string(expect));
         const size_t old_sz = out.size();
-        out.resize(old_sz + hdr[2]);
-        f.read(reinterpret_cast<char*>(out.data() + old_sz), std::streamsize(size_t(hdr[2]) * sizeof(DistillSampleV4)));
+        out.resize(old_sz + count);
+        const size_t nbytes = count * sizeof(DistillSampleV4);
+        f.read(reinterpret_cast<char*>(out.data() + old_sz), std::streamsize(nbytes));
+        if (f.gcount() != std::streamsize(nbytes) || f.fail())
+            throw std::runtime_error("Short read of EGD4 records: " + path);
+        for (size_t i = 0; i < count; ++i)
+            ValidateDistillRecord(out[old_sz + i], path, i);
     }
     return out;
+}
+
+struct LabelCoverage {
+    size_t records = 0, legal_cells = 0, labeled_cells = 0, full_labeled = 0, partially_labeled = 0;
+};
+
+static LabelCoverage ComputeLabelCoverage(const std::vector<DistillSampleV4>& v) {
+    LabelCoverage c;
+    c.records = v.size();
+    for (const auto& sm : v) {
+        const uint64_t leg = LegalMovesBitboard(sm.my, sm.opp);
+        if (!leg) continue;
+        int n_legal = 0, n_labeled = 0;
+        for (int sq = 0; sq < 64; ++sq) {
+            if (!(leg & (1ULL << sq))) continue;
+            ++n_legal;
+            if (sm.move_score[size_t(sq)] > -120) ++n_labeled;
+        }
+        c.legal_cells += size_t(n_legal);
+        c.labeled_cells += size_t(n_labeled);
+        if (n_labeled == n_legal) ++c.full_labeled;
+        else if (n_labeled > 0) ++c.partially_labeled;
+    }
+    return c;
+}
+
+static void PrintLabelCoverage(const char* name, const std::vector<DistillSampleV4>& v) {
+    const LabelCoverage c = ComputeLabelCoverage(v);
+    const double pct = c.legal_cells ? (100.0 * double(c.labeled_cells) / double(c.legal_cells)) : 0.0;
+    std::printf("  [LABELS %-8s] records=%zu legal_cells=%zu labeled=%zu (%.1f%%) full=%zu partial=%zu\n",
+                name, c.records, c.legal_cells, c.labeled_cells, pct, c.full_labeled, c.partially_labeled);
 }
 
 struct BoardKeyHash {
@@ -8078,11 +8436,42 @@ static LivePollRes PollLiveInbox(
     return res;
 }
 
+static void FsyncFileOrThrow(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0)
+        throw std::runtime_error("Cannot open " + path + " for fsync: " + std::strerror(errno));
+    if (::fsync(fd) != 0) {
+        const int e = errno;
+        ::close(fd);
+        throw std::runtime_error("fsync failed for " + path + ": " + std::strerror(e));
+    }
+    if (::close(fd) != 0)
+        throw std::runtime_error("close failed after fsync for " + path + ": " + std::strerror(errno));
+}
+
 static void SaveV4CkptAtomic(const std::string& path, const V4Spec& sp, const std::vector<float>& P) {
     if (path.empty()) return;
-    const std::string tmp = path + ".tmp";
-    SaveV4Ckpt(tmp, sp, P);
-    std::rename(tmp.c_str(), path.c_str());
+    const std::string tmp = path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+    try {
+        SaveV4Ckpt(tmp, sp, P);
+        FsyncFileOrThrow(tmp);
+        if (std::rename(tmp.c_str(), path.c_str()) != 0)
+            throw std::runtime_error("Atomic rename failed for " + path + ": " + std::strerror(errno));
+        std::string dir = ".";
+        const size_t slash = path.find_last_of('/');
+        if (slash != std::string::npos) dir = (slash == 0) ? "/" : path.substr(0, slash);
+        const int dfd = ::open(dir.c_str(), O_RDONLY);
+        if (dfd >= 0) {
+            const int fs = ::fsync(dfd);
+            const int e = errno;
+            ::close(dfd);
+            if (fs != 0)
+                throw std::runtime_error("Directory fsync failed for " + dir + ": " + std::strerror(e));
+        }
+    } catch (...) {
+        std::remove(tmp.c_str());
+        throw;
+    }
 }
 
 // =============================================================================
@@ -8099,20 +8488,95 @@ struct AzBinSample {
 };
 static_assert(sizeof(AzBinSample) == 296, "AzBinSample size mismatch");
 
-static std::vector<AzBinSample> LoadAzBin(const std::string& paths, bool d4_dedup = true) {
+// AZB header versions (coordinated with src/marsv4.cu writers):
+//   1 = legacy ambiguous self-play/Gumbel files (pre-versioning)
+//   2 = GPU self-play TD targets (root_q, final_disc = exact/TD disc margin)
+//   3 = Gumbel-MCTS TD(lambda) targets (root_q/final_disc = TD(lambda) value/margin)
+// Unknown or mixed versions are rejected rather than silently remapped.
+constexpr uint32_t kAzbMagic    = 0x31425A41u;
+constexpr uint32_t kAzbVerLegacy = 1u;
+constexpr uint32_t kAzbVerSelfplay = 2u;
+constexpr uint32_t kAzbVerGumbel = 3u;
+
+static void ValidateAzBinRecord(const AzBinSample& s, const std::string& path, size_t idx) {
+    const auto fail = [&](const std::string& why) {
+        throw std::runtime_error("Malformed AZB record " + std::to_string(idx) + " in " + path + ": " + why);
+    };
+    if ((s.my & s.opp) != 0ULL) fail("overlapping my/opp bitboards");
+    const int obst = __builtin_popcountll(s.my | s.opp);
+    if (int(s.emp) != 64 - obst)
+        fail("emp=" + std::to_string(int(s.emp)) + " expected " + std::to_string(64 - obst));
+    if (s.is_full > 1) fail("is_full out of range");
+    if (s.pad != 0 || s.pad2 != 0) fail("non-zero reserved pad");
+    if (!std::isfinite(s.root_q) || s.root_q < -1.001f || s.root_q > 1.001f) fail("root_q invalid");
+    if (!std::isfinite(s.final_disc) || s.final_disc < -64.001f || s.final_disc > 64.001f) fail("final_disc invalid");
+    if (!std::isfinite(s.weight) || s.weight < 0.0f) fail("weight invalid");
+    const uint64_t leg = LegalMovesBitboard(s.my, s.opp);
+    double psum = 0.0;
+    for (int sq = 0; sq < 64; ++sq) {
+        const float p = s.policy[size_t(sq)];
+        if (!std::isfinite(p)) fail("non-finite policy at square " + std::to_string(sq));
+        if (p < -1e-6f) fail("negative policy at square " + std::to_string(sq));
+        if ((leg >> sq) & 1ULL) {
+            psum += double(p);
+        } else if (std::fabs(p) > 1e-5f) {
+            fail("non-zero policy on illegal square " + std::to_string(sq));
+        }
+    }
+    const float ppass = s.policy[64];
+    if (!std::isfinite(ppass)) fail("non-finite pass policy");
+    if (ppass < -1e-6f) fail("negative pass policy");
+    if (leg != 0 && ppass > 1e-5f) fail("non-zero pass policy while legal moves exist");
+    psum += double(ppass);
+    if (!(psum >= 0.5 && psum <= 1.5)) fail("policy sum out of range");
+}
+
+static std::vector<AzBinSample> LoadAzBin(const std::string& paths, bool d4_dedup = true,
+                                          uint32_t expected_semantics = 0) {
     std::vector<AzBinSample> raw;
     std::stringstream ss(paths);
     std::string path;
+    uint32_t seen_version = 0;
     while (std::getline(ss, path, ',')) {
         if (path.empty()) continue;
         std::ifstream f(path, std::ios::binary);
-        if (!f) throw std::runtime_error("Cannot open AZB1 file " + path);
-        uint32_t hdr[4]{}; f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-        if (hdr[0] != 0x31425A41u || hdr[3] != sizeof(AzBinSample))
-            throw std::runtime_error("Bad AZB1 header: " + path);
+        if (!f) throw std::runtime_error("Cannot open AZB file " + path);
+        const uint64_t fsz = CheckedFileSize(f, path);
+        if (fsz < 16) throw std::runtime_error("Truncated AZB header: " + path);
+        uint32_t hdr[4]{};
+        f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        if (f.gcount() != std::streamsize(sizeof(hdr)) || f.fail())
+            throw std::runtime_error("Short read of AZB header: " + path);
+        if (hdr[0] != kAzbMagic)
+            throw std::runtime_error("Bad AZB magic: " + path);
+        const uint32_t ver = hdr[1];
+        if (ver != kAzbVerLegacy && ver != kAzbVerSelfplay && ver != kAzbVerGumbel)
+            throw std::runtime_error("Unknown AZB version " + std::to_string(ver) + ": " + path);
+        if (expected_semantics != 0 && ver != expected_semantics)
+            throw std::runtime_error("AZB version mismatch in " + path + ": got " + std::to_string(ver) +
+                                     ", expected " + std::to_string(expected_semantics));
+        if (seen_version == 0) seen_version = ver;
+        else if (seen_version != ver)
+            throw std::runtime_error("Mixed AZB semantics/versions across files at " + path);
+        if (hdr[3] != uint32_t(sizeof(AzBinSample)))
+            throw std::runtime_error("Bad AZB stride " + std::to_string(hdr[3]) + ": " + path);
+        const size_t count = hdr[2];
+        if (count == 0 || count > kMaxAzBinRecords)
+            throw std::runtime_error("AZB record count out of bounds: " + path);
+        if (raw.size() > kMaxAzBinRecords || count > kMaxAzBinRecords - raw.size())
+            throw std::runtime_error("Combined AZB record count exceeds limit: " + path);
+        const uint64_t expect = 16ull + uint64_t(count) * uint64_t(sizeof(AzBinSample));
+        if (fsz != expect)
+            throw std::runtime_error("AZB file size mismatch in " + path + ": got " + std::to_string(fsz) +
+                                     " bytes, expected " + std::to_string(expect));
         const size_t old_sz = raw.size();
-        raw.resize(old_sz + hdr[2]);
-        f.read(reinterpret_cast<char*>(raw.data() + old_sz), std::streamsize(size_t(hdr[2]) * sizeof(AzBinSample)));
+        raw.resize(old_sz + count);
+        const size_t nbytes = count * sizeof(AzBinSample);
+        f.read(reinterpret_cast<char*>(raw.data() + old_sz), std::streamsize(nbytes));
+        if (f.gcount() != std::streamsize(nbytes) || f.fail())
+            throw std::runtime_error("Short read of AZB records: " + path);
+        for (size_t i = 0; i < count; ++i)
+            ValidateAzBinRecord(raw[old_sz + i], path, i);
     }
     if (!d4_dedup || raw.empty()) return raw;
     // Exact D4-canonical deduplication + target averaging (kills mode collapse & 3.7x opening skew!)
@@ -8141,7 +8605,7 @@ static std::vector<AzBinSample> LoadAzBin(const std::string& paths, bool d4_dedu
             a.sm = s;
             a.sm.my = cm; a.sm.opp = co;
             std::memset(a.sm.policy, 0, sizeof(a.sm.policy));
-            a.sm.root_q = 0.0f; a.sm.final_disc = 0.0f;
+            a.sm.root_q = 0.0f; a.sm.final_disc = 0.0f; a.sm.weight = 0.0f;
         }
         for (int sq = 0; sq < 64; ++sq) {
             if (s.policy[sq] > 0.0f) a.sm.policy[D4MapSq(best_sym, sq)] += s.policy[sq];
@@ -8149,6 +8613,7 @@ static std::vector<AzBinSample> LoadAzBin(const std::string& paths, bool d4_dedu
         a.sm.policy[64] += s.policy[64];
         a.sm.root_q     += s.root_q;
         a.sm.final_disc += s.final_disc;
+        a.sm.weight     += s.weight;
         a.count += 1;
     }
     std::vector<AzBinSample> out;
@@ -8156,13 +8621,16 @@ static std::vector<AzBinSample> LoadAzBin(const std::string& paths, bool d4_dedu
     for (auto& kv : mp) {
         auto& a = kv.second;
         const float inv = 1.0f / float(a.count);
+        // Average numeric targets and weight consistently; retain first record's discrete metadata (ply/emp/is_full).
         for (int k = 0; k < 65; ++k) a.sm.policy[k] *= inv;
         a.sm.root_q     *= inv;
         a.sm.final_disc *= inv;
+        a.sm.weight     *= inv;
         out.push_back(a.sm);
     }
-    std::printf("  [D4-DEDUP] %zu raw AZB1 samples -> %zu unique D4-canonical boards (%.1f%% dup collapsed!)\n",
-                raw.size(), out.size(), 100.0 * double(raw.size() - out.size()) / double(raw.size()));
+    std::printf("  [D4-DEDUP] %zu raw AZB samples (v%u) -> %zu unique D4-canonical boards (%.1f%% dup collapsed!)\n",
+                raw.size(), seen_version, out.size(),
+                100.0 * double(raw.size() - out.size()) / double(raw.size()));
     return out;
 }
 
@@ -8178,9 +8646,57 @@ static_assert(sizeof(Tier1Sample) == 304, "Tier1Sample size mismatch");
 static std::vector<Tier1Sample> LoadTier1(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("Cannot open " + path);
-    uint32_t hdr[4]{}; f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-    std::vector<Tier1Sample> out(hdr[2]);
-    f.read(reinterpret_cast<char*>(out.data()), std::streamsize(out.size() * sizeof(Tier1Sample)));
+    const uint64_t fsz = CheckedFileSize(f, path);
+    if (fsz < 16) throw std::runtime_error("Truncated Tier1 probe header: " + path);
+    uint32_t hdr[4]{};
+    f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (f.gcount() != std::streamsize(sizeof(hdr)) || f.fail())
+        throw std::runtime_error("Short read of Tier1 probe header: " + path);
+    if (hdr[0] != 0x38544F53u)  // "SOT8"
+        throw std::runtime_error("Bad Tier1 probe magic: " + path);
+    if (hdr[1] != 1u)
+        throw std::runtime_error("Unsupported Tier1 probe version " + std::to_string(hdr[1]) + ": " + path);
+    if (hdr[3] != uint32_t(sizeof(Tier1Sample)))
+        throw std::runtime_error("Bad Tier1 probe record size " + std::to_string(hdr[3]) + ": " + path);
+    const size_t count = hdr[2];
+    if (count == 0 || count > kMaxTier1Records)
+        throw std::runtime_error("Tier1 probe count out of bounds: " + path);
+    const uint64_t expect = 16ull + uint64_t(count) * uint64_t(sizeof(Tier1Sample));
+    if (fsz != expect)
+        throw std::runtime_error("Tier1 probe size mismatch in " + path + ": got " + std::to_string(fsz) +
+                                 " bytes, expected " + std::to_string(expect));
+    std::vector<Tier1Sample> out(count);
+    const size_t nbytes = count * sizeof(Tier1Sample);
+    f.read(reinterpret_cast<char*>(out.data()), std::streamsize(nbytes));
+    if (f.gcount() != std::streamsize(nbytes) || f.fail())
+        throw std::runtime_error("Short read of Tier1 probe records: " + path);
+    for (size_t i = 0; i < count; ++i) {
+        const Tier1Sample& sm = out[i];
+        const auto fail = [&](const std::string& why) {
+            throw std::runtime_error("Malformed Tier1 record " + std::to_string(i) + " in " + path + ": " + why);
+        };
+        if ((sm.my & sm.opp) != 0ULL) fail("overlapping my/opp bitboards");
+        const int obst = __builtin_popcountll(sm.my | sm.opp);
+        if (int(sm.empty_cnt) != 64 - obst) fail("empty_cnt mismatch");
+        if (sm.legal_mask != LegalMovesBitboard(sm.my, sm.opp)) fail("legal_mask mismatch");
+        if ((sm.near_mask & ~sm.legal_mask) != 0ULL) fail("near_mask outside legal moves");
+        if (!std::isfinite(sm.value)) fail("non-finite value");
+        if (sm.pad[0] || sm.pad[1]) fail("non-zero reserved pad");
+        if (sm.legal_mask) {
+            if (sm.best_sq >= 64 || !(sm.legal_mask & (1ULL << sm.best_sq)))
+                fail("best_sq not legal");
+        } else if (sm.best_sq != 64 && sm.best_sq != 255) {
+            fail("invalid pass best_sq");
+        }
+        double psum = 0.0;
+        for (int k = 0; k < 65; ++k) {
+            const float p = sm.policy[k];
+            if (!std::isfinite(p)) fail("non-finite policy");
+            if (p < -1e-6f) fail("negative policy");
+            psum += double(p);
+        }
+        if (!(psum >= 0.5 && psum <= 1.5)) fail("policy sum out of range");
+    }
     return out;
 }
 
@@ -8197,6 +8713,7 @@ static void RunBenchOpt(int spec_id, const std::string& ckpt_path, const std::st
     V4Spec sp = ckpt_path.empty() ? V4Spec::Build(spec_id) : LoadV4Ckpt(ckpt_path, P);
     if (k1_ov > 0) sp.K1 = k1_ov;
     if (k2_ov > 0) sp.K2 = k2_ov;
+    ValidateV4SpecForUse(sp, "RunBenchOpt");
     if (ckpt_path.empty()) P = sp.InitParams(42u);
     auto val = LoadTier1(val_path);
     const int B = int(val.size());
@@ -8339,7 +8856,7 @@ static void RunBenchOpt(int spec_id, const std::string& ckpt_path, const std::st
             eng_tf.d_P + sp.off_wpskip, eng_tf.d_P + sp.off_bp1, eng_tf.d_W_pfg,
             eng_tf.d_P + sp.off_wp2, eng_tf.d_P + sp.off_bp2, eng_tf.d_P + sp.off_wpass, eng_tf.d_P + sp.off_bpass,
             eng_tf.d_P + sp.off_wleg, eng_tf.d_P + sp.off_cleg, eng_tf.d_P + sp.off_aleg,
-            eng_tf.d_tpi, eng_tf.d_lm, nullptr, 0.10f, B1,
+            eng_tf.d_tpi, eng_tf.d_lm, nullptr, nullptr, 0.10f, B1,
             eng_tf.d_pol_gu, eng_tf.d_gS_cur, eng_tf.d_gM_reg, eng_tf.d_m_gS_cur, eng_tf.d_gM_glb,
             b_uval ? eng_tf.d_gu_val : nullptr,
             eng_tf.d_gW_pqin, eng_tf.d_gW_pqout, eng_tf.d_gW_pe, eng_tf.d_gW_pdc,
@@ -8484,9 +9001,9 @@ struct Q15ParityRes {
 
 static Q15ParityRes RunQ15ParityV4(const V4Spec& sp, const std::vector<float>& Pf, const std::vector<Tier1Sample>& val) {
     Q15ParityRes res;
-    if (val.empty()) return res;
+    if (val.empty() || int(Pf.size()) != sp.total_params || !AllFiniteFVec(Pf)) return res;
     std::vector<double> P(Pf.begin(), Pf.end());
-    // Also build per-span symmetric INT8 weights (31.91 KB = 8x BRAMs!) for compression parity test
+    // Also build per-span symmetric INT8 weights (31.91 KB = 8x BRAMs!) for simulated compression parity
     std::vector<double> P8 = P;
     for (const auto& span : sp.spans) {
         double amax = 1e-6;
@@ -8495,11 +9012,11 @@ static Q15ParityRes RunQ15ParityV4(const V4Spec& sp, const std::vector<float>& P
         for (int i = 0; i < span.sz; ++i)
             P8[span.off + i] = double(std::clamp(int32_t(std::llround(P8[span.off + i] * sc)), -127, 127)) * isc;
     }
-    std::printf("\n[BIT-ACCURATE Q1.15 & INT8 PARITY: %s (%d params = %.2f KB Q1.15 / %.2f KB INT8)]\n",
+    std::printf("\n[FP64-SIMULATED Q1.15 & INT8 PARITY (not bit-accurate hardware): %s (%d params = %.2f KB Q1.15 / %.2f KB INT8)]\n",
                 sp.name.c_str(), sp.total_params, sp.total_params * 2.0 / 1024.0, sp.total_params * 1.0 / 1024.0);
-    int leg_f=0, t1_f=0, nr_f=0, vs_f=0, leg_q=0, t1_q=0, nr_q=0, vs_q=0, leg_8=0, t1_8=0, nr_8=0, vs_8=0, vn=0;
+    int leg_f=0, t1_f=0, nr_f=0, vs_f=0, leg_q=0, t1_q=0, nr_q=0, vs_q=0, leg_8=0, t1_8=0, nr_8=0, vs_8=0, vn=0, bad=0;
     double mae_f=0, mae_q=0, mae_8=0, mne_q=0;
-    #pragma omp parallel for reduction(+:leg_f,t1_f,nr_f,vs_f,leg_q,t1_q,nr_q,vs_q,leg_8,t1_8,nr_8,vs_8,vn,mae_f,mae_q,mae_8) reduction(max:mne_q)
+    #pragma omp parallel for reduction(+:leg_f,t1_f,nr_f,vs_f,leg_q,t1_q,nr_q,vs_q,leg_8,t1_8,nr_8,vs_8,vn,mae_f,mae_q,mae_8,bad) reduction(max:mne_q)
     for (int i = 0; i < int(val.size()); ++i) {
         const auto& sm = val[i];
         uint8_t bd[64]; PackBoardSym(sm.my, sm.opp, 0, bd);
@@ -8507,8 +9024,16 @@ static Q15ParityRes RunQ15ParityV4(const V4Spec& sp, const std::vector<float>& P
         double lgf[65], vf=0, mf=0, lgq[65], vq=0, mq=0, lg8[65], v8=0, m8=0, ne=0;
         ForwardLossFp64V4(sp, P,  bd, sp.K1, sp.K2, nullptr, nullptr, 0, 0, 0, 0, 0, lgf, &vf, &mf, false, nullptr);
         ForwardLossFp64V4(sp, P,  bd, sp.K1, sp.K2, nullptr, nullptr, 0, 0, 0, 0, 0, lgq, &vq, &mq, true, &ne);
-        ForwardLossFp64V4(sp, P8, bd, sp.K1, sp.K2, nullptr, nullptr, 0, 0, 0, 0, 0, lg8, &v8, &m8, true, nullptr);
+        // INT8 arm: P8 is already per-span INT8-quantized; do not re-quantize weights through Q1.15.
+        // States/features still take the q15_mode path (q15_mode=true, quantize_weights=false).
+        ForwardLossFp64V4(sp, P8, bd, sp.K1, sp.K2, nullptr, nullptr, 0, 0, 0, 0, 0, lg8, &v8, &m8,
+                          true, nullptr, 1.0, 1.0, 1.0, false);
+        if (!std::isfinite(ne)) { ++bad; ne = 0.0; }
         mne_q = std::max(mne_q, ne);
+        const bool ok_f = std::isfinite(vf) && std::isfinite(mf) && AllFiniteD(lgf, 65);
+        const bool ok_q = std::isfinite(vq) && std::isfinite(mq) && AllFiniteD(lgq, 65);
+        const bool ok_8 = std::isfinite(v8) && std::isfinite(m8) && AllFiniteD(lg8, 65);
+        if (!ok_f || !ok_q || !ok_8) { ++bad; continue; }
         auto score = [&](const double lg[65], double v, int& lo, int& t1, int& nr, int& vs, double& ma) {
             int rtop = int(std::max_element(lg, lg + 65) - lg);
             if (leg ? (rtop < 64 && (leg & (1ULL << rtop))) : (rtop == 64)) ++lo;
@@ -8527,16 +9052,16 @@ static Q15ParityRes RunQ15ParityV4(const V4Spec& sp, const std::vector<float>& P
     const double N = double(val.size());
     std::printf("  K=%d+%d | FP32 : Leg=%5.1f%% Top1=%5.1f%% Near=%5.1f%% ValS=%5.1f%% MAE=%.3f\n",
                 sp.K1, sp.K2, 100.0*leg_f/N, 100.0*t1_f/N, 100.0*nr_f/N, 100.0*vs_f/std::max(1,vn), mae_f/N);
-    std::printf("        | Q1.15: Leg=%5.1f%% Top1=%5.1f%% Near=%5.1f%% ValS=%5.1f%% MAE=%.3f | max_norm_err=%.2e\n",
+    std::printf("        | Q1.15: Leg=%5.1f%% Top1=%5.1f%% Near=%5.1f%% ValS=%5.1f%% MAE=%.3f | max_norm_err=%.2e (FP64 simulated)\n",
                 100.0*leg_q/N, 100.0*t1_q/N, 100.0*nr_q/N, 100.0*vs_q/std::max(1,vn), mae_q/N, mne_q);
-    std::printf("        | INT8 : Leg=%5.1f%% Top1=%5.1f%% Near=%5.1f%% ValS=%5.1f%% MAE=%.3f (weights INT8 + states Q1.15!)\n",
+    std::printf("        | INT8 : Leg=%5.1f%% Top1=%5.1f%% Near=%5.1f%% ValS=%5.1f%% MAE=%.3f (FP64 allowed; weights INT8, states Q1.15)\n",
                 100.0*leg_8/N, 100.0*t1_8/N, 100.0*nr_8/N, 100.0*vs_8/std::max(1,vn), mae_8/N);
     std::fflush(stdout);
     res.leg_fp32 = 100.0 * leg_f / N; res.top1_fp32 = 100.0 * t1_f / N; res.near_fp32 = 100.0 * nr_f / N;
     res.vals_fp32 = 100.0 * vs_f / std::max(1, vn); res.mae_fp32 = mae_f / N;
     res.leg_q15 = 100.0 * leg_q / N; res.top1_q15 = 100.0 * t1_q / N; res.mae_q15 = mae_q / N; res.max_norm_err = mne_q;
     res.leg_int8 = 100.0 * leg_8 / N; res.top1_int8 = 100.0 * t1_8 / N; res.mae_int8 = mae_8 / N;
-    res.valid = true;
+    res.valid = (bad == 0);
     return res;
 }
 
@@ -8594,9 +9119,88 @@ static std::vector<std::tuple<std::string, int, int, int, bool>> BuildV4Mp2sMatr
 }
 
 
-static bool VerifyV4Gates(const std::string& val_path) {
+static bool VerifyMp2sIntegrationAndSlots() {
+    bool ok = true;
+    auto check_slots = [&](const V4Spec& sp, const char* label, bool require_one_sided) {
+        const auto mats = BuildV4Mp2sMatrices(sp);
+        std::vector<int> owner(size_t(sp.total_params), -1);
+        int one_sided = 0, covered = 0;
+        for (size_t mi = 0; mi < mats.size(); ++mi) {
+            const auto& t = mats[mi];
+            const std::string& nm = std::get<0>(t);
+            const int off = std::get<1>(t), m = std::get<2>(t), n = std::get<3>(t);
+            if (off < 0 || m < 2 || n < 2 || uint64_t(off) + uint64_t(m) * n > uint64_t(sp.total_params)) {
+                std::printf("  [GATE 5B SLOTS %s] FAIL invalid matrix slot %s (%d,%d,%d)\n",
+                            label, nm.c_str(), off, m, n);
+                ok = false;
+                continue;
+            }
+            if (m > 160 || n > 160) ++one_sided;
+            for (int i = 0; i < m * n; ++i) {
+                int& own = owner[size_t(off + i)];
+                if (own != -1) {
+                    std::printf("  [GATE 5B SLOTS %s] FAIL overlap at param %d between slot %d and %d\n",
+                                label, off + i, own, int(mi));
+                    ok = false;
+                    break;
+                }
+                own = int(mi);
+                ++covered;
+            }
+        }
+        std::printf("  [GATE 5B SLOTS %-6s] %zu matrix slots cover %d/%d params; one-sided (dim>160)=%d\n",
+                    label, mats.size(), covered, sp.total_params, one_sided);
+        if (require_one_sided && one_sided == 0) {
+            std::printf("  [GATE 5B SLOTS %s] FAIL expected documented one-sided H4 V_val/V_mar slots\n", label);
+            ok = false;
+        }
+    };
+    check_slots(V4Spec::Build(0), "TinyH1", false);
+    check_slots(V4Spec::Build(4), "H4", true);
+
+    // Exercise the actual Mp2sHybridOptimizer::Step + WSD schedule used by training.
+    V4Spec tiny = V4Spec::Build(0);
+    auto P = tiny.InitParams(7u);
+    auto mats = BuildV4Mp2sMatrices(tiny);
+    auto dec = tiny.DecayMask();
+    cybernetics::Mp2sHybridOptimizer opt;
+    opt.Init(tiny.total_params, dec, mats, 160);
+    opt.refresh_every = 1;  // validated positive in CLI as well
+    opt.mat_lr_mult = 1.5;
+    opt.rms_mult = 0.25;
+    std::vector<float> G(P.size());
+    for (size_t i = 0; i < G.size(); ++i) G[i] = float(std::sin(0.37 * double(i) + 0.11));
+    const std::vector<float> P0 = P;
+    bool step_ok = true;
+    for (int st = 0; st < 3; ++st) {
+        try {
+            opt.Step(P.data(), G.data(), 0.01f, 0.01f, 1.0f);
+        } catch (const std::exception& e) {
+            std::printf("  [GATE 5B OPT-INT] FAIL Step threw: %s\n", e.what());
+            step_ok = false;
+            break;
+        }
+        if (!AllFiniteFVec(P)) { step_ok = false; break; }
+    }
+    bool changed = false;
+    if (step_ok) {
+        for (size_t i = 0; i < P.size(); ++i) if (P[i] != P0[i]) { changed = true; break; }
+        if (!changed) step_ok = false;
+    }
+    cybernetics::WsdSchedule sched{1e-2f, 1e-4f, 0.1f, 0.8f};
+    const float s0 = sched.Eval(0.0f), s_half = sched.Eval(0.5f), s_end = sched.Eval(1.0f);
+    const bool sched_ok = std::isfinite(s0) && std::isfinite(s_half) && std::isfinite(s_end) &&
+                          std::fabs(s0) < 1e-8f && std::fabs(s_half - 1e-2f) < 1e-6f &&
+                          std::fabs(s_end - 1e-4f) < 1e-5f;
+    std::printf("  [GATE 5B OPT-INT] 3x Step finite=%s changed=%s | WSD finite/shape=%s\n",
+                step_ok ? "yes" : "NO", changed ? "yes" : "NO", sched_ok ? "yes" : "NO");
+    if (!step_ok || !sched_ok) ok = false;
+    return ok;
+}
+
+static bool VerifyV4Gates(const std::string& val_path, const std::string& ckpt_path = "") {
     std::printf("================================================================================\n");
-    std::printf("L2_MarsV4 VERIFICATION GATES (H1 PureLin / H2 FiLMRes / H3 DualStd — ALL <= 64 KB Q1.15!)\n");
+    std::printf("L2_MarsV4 VERIFICATION GATES (training-path TF32/MP/TC + FP64 + fail-closed checks)\n");
     std::printf("================================================================================\n");
     bool ok = true;
 
@@ -8621,6 +9225,26 @@ static bool VerifyV4Gates(const std::string& val_path) {
         boards.push_back(s);
     }
 
+    // Probe is required for --verify: missing/malformed/too-small fails closed.
+    std::vector<Tier1Sample> probe;
+    if (val_path.empty()) {
+        std::printf("  [GATE 4 PROBE] FAIL: no probe path provided\n");
+        ok = false;
+    } else {
+        try {
+            probe = LoadTier1(val_path);
+            if (probe.size() < 32) {
+                std::printf("  [GATE 4 PROBE] FAIL: probe has %zu boards (<32)\n", probe.size());
+                ok = false;
+            } else {
+                std::printf("  [GATE 4 PROBE] validated %zu boards from %s\n", probe.size(), val_path.c_str());
+            }
+        } catch (const std::exception& e) {
+            std::printf("  [GATE 4 PROBE] FAIL: %s\n", e.what());
+            ok = false;
+        }
+    }
+
     // Gate 0: Layer-0 GPU SWAR vs FP64 CPU exactness check (including deg-2 quadratic phi[0..10]!)
     {
         V4Spec sp = V4Spec::Build(0);
@@ -8636,6 +9260,8 @@ static bool VerifyV4Gates(const std::string& val_path) {
         CUDA_CHECK(cudaMemcpy(gg.data(), eng.d_gauge,    gg.size() * 8, cudaMemcpyDeviceToHost));
         double max_df = 0.0, max_dp = 0.0, max_sf = 0.0, max_sp = 0.0;
         uint64_t gxor = 0ULL;
+        const bool gpu_finite = AllFiniteF(fg.data(), fg.size()) && AllFiniteF(pg.data(), pg.size());
+        bool cpu_finite = true;
         for (int i = 0; i < 8; ++i) {
             uint8_t dt[64], dts[64];
             double df64[64 * kHopfFeats], ph64[kPhaseDim];
@@ -8643,19 +9269,26 @@ static bool VerifyV4Gates(const std::string& val_path) {
             uint64_t gl64[64 * kGaugeLinks], gls[64 * kGaugeLinks];
             RunLayer0V4Cpu(&bds[i * 64], dt, df64, ph64, gl64, false);
             RunLayer0V4SwarCpu(boards[i].my, boards[i].opp, dts, dfs, phs, gls);
+            if (!AllFiniteD(df64, 64 * kHopfFeats) || !AllFiniteD(ph64, kPhaseDim) ||
+                !AllFiniteF(dfs, 64 * kHopfFeats) || !AllFiniteF(phs, kPhaseDim))
+                cpu_finite = false;
             for (int k = 0; k < 64 * kHopfFeats; ++k) {
-                max_df = std::max(max_df, std::fabs(double(fg[i*64*kHopfFeats + k]) - df64[k]));
-                max_sf = std::max(max_sf, std::fabs(double(dfs[k]) - df64[k]));
+                AccMaxAbs(max_df, double(fg[i*64*kHopfFeats + k]) - df64[k]);
+                AccMaxAbs(max_sf, double(dfs[k]) - df64[k]);
             }
             for (int k = 0; k < kPhaseDim; ++k) {
-                max_dp = std::max(max_dp, std::fabs(double(pg[i*kPhaseDim + k]) - ph64[k]));
-                max_sp = std::max(max_sp, std::fabs(double(phs[k]) - ph64[k]));
+                AccMaxAbs(max_dp, double(pg[i*kPhaseDim + k]) - ph64[k]);
+                AccMaxAbs(max_sp, double(phs[k]) - ph64[k]);
             }
             for (int k = 0; k < 64 * kGaugeLinks; ++k) gxor |= (gg[i*64*kGaugeLinks + k] ^ gl64[k]) | (gls[k] ^ gl64[k]);
         }
-        std::printf("  [GATE 0 LAYER-0   ] GPU/SWAR vs FP64 | max|dFeat|=%.2e/%.2e max|dPhi|=%.2e/%.2e gauge_xor=%llu\n",
-                    max_df, max_sf, max_dp, max_sp, (unsigned long long)gxor);
-        if (max_df > 1e-6 || max_dp > 1e-6 || max_sf > 1e-6 || max_sp > 1e-6 || gxor != 0ULL) ok = false;
+        const bool gate0_ok = gpu_finite && cpu_finite && std::isfinite(max_df) && std::isfinite(max_dp) &&
+                              std::isfinite(max_sf) && std::isfinite(max_sp) && max_df <= 1e-6 &&
+                              max_dp <= 1e-6 && max_sf <= 1e-6 && max_sp <= 1e-6 && gxor == 0ULL;
+        std::printf("  [GATE 0 LAYER-0   ] GPU/SWAR vs FP64 | finite=%d/%d max|dFeat|=%.2e/%.2e max|dPhi|=%.2e/%.2e gauge_xor=%llu %s\n",
+                    int(gpu_finite), int(cpu_finite), max_df, max_sf, max_dp, max_sp,
+                    (unsigned long long)gxor, gate0_ok ? "PASS" : "FAIL");
+        if (!gate0_ok) ok = false;
     }
 
     // Gate 1: Exact D4 Invariance & Equivariance + Gate 1b GPU vs CPU (including ALL 65 unmasked logits!) on Specs 1, 2, 3, 4!
@@ -8670,36 +9303,44 @@ static bool VerifyV4Gates(const std::string& val_path) {
                 PackBoardSym(boards[i].my, boards[i].opp, sym, &bds[(i * 8 + sym) * 64]);
         std::vector<float> lgs(8 * 8 * 65), vs(8 * 8), ms(8 * 8);
         eng.EvalBatch(bds.data(), 64, sp.K1, sp.K2, lgs.data(), vs.data(), ms.data());
+        const bool eval_finite = AllFiniteF(lgs.data(), lgs.size()) &&
+                                 AllFiniteF(vs.data(), vs.size()) && AllFiniteF(ms.data(), ms.size());
 
         double max_dv = 0, max_dm = 0, max_dp = 0, max_dpass = 0;
         for (int i = 0; i < 8; ++i) {
             const float v0 = vs[i * 8], m0 = ms[i * 8];
             const float* lg0 = &lgs[(i * 8) * 65];
             for (int sym = 1; sym < 8; ++sym) {
-                max_dv    = std::max(max_dv,    std::fabs(double(vs[i * 8 + sym] - v0)));
-                max_dm    = std::max(max_dm,    std::fabs(double(ms[i * 8 + sym] - m0)));
+                AccMaxAbs(max_dv, double(vs[i * 8 + sym]) - double(v0));
+                AccMaxAbs(max_dm, double(ms[i * 8 + sym]) - double(m0));
                 const float* lgsym = &lgs[(i * 8 + sym) * 65];
-                max_dpass = std::max(max_dpass, std::fabs(double(lgsym[64] - lg0[64])));
+                AccMaxAbs(max_dpass, double(lgsym[64]) - double(lg0[64]));
                 for (int sq = 0; sq < 64; ++sq) {
-                    max_dp = std::max(max_dp, std::fabs(double(lgsym[D4MapSq(sym, sq)] - lg0[sq])));
+                    AccMaxAbs(max_dp, double(lgsym[D4MapSq(sym, sq)]) - double(lg0[sq]));
                 }
             }
         }
-        std::printf("  [GATE 1 D4  Spec %d ] 8x8 syms | max|dV|=%.2e max|dM|=%.2e max|dPol|=%.2e max|dPass|=%.2e\n",
-                    sid, max_dv, max_dm, max_dp, max_dpass);
-        if (max_dv > 1e-4 || max_dm > 1e-4 || max_dp > 1e-4 || max_dpass > 1e-4) ok = false;
+        const bool gate1_ok = eval_finite && std::isfinite(max_dv) && std::isfinite(max_dm) &&
+                              std::isfinite(max_dp) && std::isfinite(max_dpass) &&
+                              max_dv <= 1e-4 && max_dm <= 1e-4 && max_dp <= 1e-4 && max_dpass <= 1e-4;
+        std::printf("  [GATE 1 D4  Spec %d ] finite=%d | max|dV|=%.2e max|dM|=%.2e max|dPol|=%.2e max|dPass|=%.2e %s\n",
+                    sid, int(eval_finite), max_dv, max_dm, max_dp, max_dpass, gate1_ok ? "PASS" : "FAIL");
+        if (!gate1_ok) ok = false;
 
         CpuV4Model cm; cm.InitFromSpecParams(sp, P);
         double max_cv = 0, max_cp = 0, max_clg = 0;
+        bool cpu_finite = true;
         for (int i = 0; i < 8; ++i) {
             float cpu_lgs[65]{};
             CpuV4Model::DumpTap tap{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, cpu_lgs};
             auto pv_tap = cm.Eval(boards[i], 1.0f, &tap);
             auto pv     = cm.Eval(boards[i], 1.0f, nullptr);
-            max_cv = std::max(max_cv, std::fabs(double(pv.value - vs[i * 8])));
+            if (!std::isfinite(pv.value) || !std::isfinite(pv_tap.value) || !AllFiniteF(cpu_lgs, 65))
+                cpu_finite = false;
+            AccMaxAbs(max_cv, double(pv.value) - double(vs[i * 8]));
             const float* lg0 = &lgs[(i * 8) * 65];
             for (int j = 0; j < 65; ++j)
-                max_clg = std::max(max_clg, std::fabs(double(cpu_lgs[j] - lg0[j])));
+                AccMaxAbs(max_clg, double(cpu_lgs[j]) - double(lg0[j]));
             uint64_t leg = boards[i].LegalMask();
             if (leg) {
                 float mx = -1e30f; uint64_t m = leg;
@@ -8710,13 +9351,17 @@ static bool VerifyV4Gates(const std::string& val_path) {
                 while (m) {
                     int sq = __builtin_ctzll(m); m &= m-1;
                     float pr = std::exp(lg0[sq]-mx)/sm;
-                    max_cp = std::max(max_cp, std::fabs(double(pr - pv.probs[size_t(sq)])));
-                    max_cp = std::max(max_cp, std::fabs(double(pv_tap.probs[size_t(sq)] - pv.probs[size_t(sq)])));
+                    AccMaxAbs(max_cp, double(pr) - double(pv.probs[size_t(sq)]));
+                    AccMaxAbs(max_cp, double(pv_tap.probs[size_t(sq)]) - double(pv.probs[size_t(sq)]));
                 }
             }
         }
-        std::printf("  [GATE 1b GPU/CPU S%d] max|dV|=%.2e max|dProb|=%.2e max|dLogit65|=%.2e\n", sid, max_cv, max_cp, max_clg);
-        if (max_cv > 1e-4 || max_cp > 1e-4 || max_clg > 1e-3) ok = false;
+        const bool gate1b_ok = cpu_finite && eval_finite && std::isfinite(max_cv) &&
+                               std::isfinite(max_cp) && std::isfinite(max_clg) &&
+                               max_cv <= 1e-4 && max_cp <= 1e-4 && max_clg <= 1e-3;
+        std::printf("  [GATE 1b GPU/CPU S%d] finite=%d max|dV|=%.2e max|dProb|=%.2e max|dLogit65|=%.2e %s\n",
+                    sid, int(cpu_finite && eval_finite), max_cv, max_cp, max_clg, gate1b_ok ? "PASS" : "FAIL");
+        if (!gate1b_ok) ok = false;
     }
 
     // Gate 2: 128-Loop Native S^2 Unitarity Check (64+64 ticks in FP64!) across all 4 Tiny specs
@@ -8727,18 +9372,23 @@ static bool VerifyV4Gates(const std::string& val_path) {
         uint8_t bd[64]; PackBoardSym(boards[2].my, boards[2].opp, 0, bd);
         double ne = 0, v = 0;
         ForwardLossFp64V4(sp, Pd, bd, 64, 64, nullptr, nullptr, 0, 0, 0, 0, 0, nullptr, &v, nullptr, false, &ne);
-        std::printf("  [GATE 2 128-LOOP S%2d] K=64+64 max_norm_err=%.2e (val=%+.4f)\n", tid, ne, v);
-        if (ne > 1e-11 || !std::isfinite(v)) ok = false;
+        const bool g2_ok = std::isfinite(ne) && std::isfinite(v) && ne <= 1e-11;
+        std::printf("  [GATE 2 128-LOOP S%2d] K=64+64 max_norm_err=%.2e (val=%+.4f) %s\n",
+                    tid, ne, v, g2_ok ? "PASS" : "FAIL");
+        if (!g2_ok) ok = false;
     }
 
-    // Gate 3: Exact FP64 Central-Difference Gradcheck across EVERY parameter span of H1(0), H2(12), H3(13), H4(14)!
-    for (int tid : {0, 12, 13, 14}) {
+    // Gate 3: Exact FP64 Central-Difference Gradcheck across EVERY parameter span
+    // of H1(0), H2(12), H3(13), H4(14) AND full H4 spec 4, using the exact training
+    // loss weights (0.10 policy / 1.5 value / 1.5 margin) plus per-sample weights.
+    for (int tid : {0, 12, 13, 14, 4}) {
         V4Spec sp = V4Spec::Build(tid);
         auto Pf = sp.InitParams(42u + uint32_t(tid));
         std::vector<double> Pd(Pf.begin(), Pf.end());
         const int B = 3;
         std::vector<uint8_t> bd(B * 64);
         std::vector<float> tpi(B * 65, 0.0f), lm(B * 65, 0.0f), tv(B), tm(B);
+        std::vector<float> pw(B), mw(B), vw(B);
         for (int b = 0; b < B; ++b) {
             PackBoardSym(boards[b + 1].my, boards[b + 1].opp, 0, &bd[b * 64]);
             uint64_t leg = boards[b + 1].LegalMask();
@@ -8749,18 +9399,28 @@ static bool VerifyV4Gates(const std::string& val_path) {
             }
             tv[b] = -0.35f + 0.35f * b;
             tm[b] =  0.22f - 0.18f * b;
+            pw[b] = 0.60f + 0.25f * b;
+            mw[b] = 0.80f + 0.15f * b;
+            vw[b] = 1.00f - 0.10f * b;
         }
-        CudaV4Engine eng(sp, 8, 8, false);
+        const float lam_leg = 0.10f, lam_val = 1.5f, lam_mar = 1.5f;
+        CudaV4Engine eng(sp, 8, 16, false);
         eng.UploadParams(Pf);
-        auto l_gpu = eng.ForwardBackward(bd.data(), tpi.data(), lm.data(), tv.data(), tm.data(), B, sp.K1, sp.K2, 0.25f, 1.2f, 0.7f);
+        auto l_gpu = eng.ForwardBackward(bd.data(), tpi.data(), lm.data(), tv.data(), tm.data(), B,
+                                         sp.K1, sp.K2, lam_leg, lam_val, lam_mar,
+                                         pw.data(), mw.data(), vw.data());
         auto G_gpu = eng.DownloadGrads();
+        const bool gpu_finite = AllFiniteF(l_gpu.data(), l_gpu.size()) && AllFiniteFVec(G_gpu);
 
         auto eval_cpu = [&](const std::vector<double>& Pv) {
             double l = 0.0;
             for (int b = 0; b < B; ++b) {
                 double tp64[65], lm64[65];
                 for (int j = 0; j < 65; ++j) { tp64[j] = tpi[b*65+j]; lm64[j] = lm[b*65+j]; }
-                l += ForwardLossFp64V4(sp, Pv, &bd[b*64], sp.K1, sp.K2, tp64, lm64, tv[b], tm[b], 0.25, 1.2, 0.7, nullptr, nullptr, nullptr);
+                l += ForwardLossFp64V4(sp, Pv, &bd[b*64], sp.K1, sp.K2, tp64, lm64, tv[b], tm[b],
+                                       double(lam_leg), double(lam_val), double(lam_mar),
+                                       nullptr, nullptr, nullptr, false, nullptr,
+                                       double(pw[b]), double(mw[b]), double(vw[b]));
             }
             return l / B;
         };
@@ -8768,39 +9428,161 @@ static bool VerifyV4Gates(const std::string& val_path) {
         double max_rel = 0.0; std::string worst; double wa = 0, wn = 0;
         const double eps = 1e-5;
         int checked = 0;
-        for (const auto& span : sp.spans) {
-            const int ns = std::min(3, span.sz);
-            for (int k = 0; k < ns; ++k) {
-                const int idx = span.off + (k * span.sz) / ns;
-                const double orig = Pd[idx];
-                Pd[idx] = orig + eps; double lp = eval_cpu(Pd);
-                Pd[idx] = orig - eps; double lm_v = eval_cpu(Pd);
-                Pd[idx] = orig;
-                const double num = (lp - lm_v) / (2.0 * eps);
-                const double ana = G_gpu[idx];
-                const double rel = std::fabs(ana - num) / std::max({1e-4, std::fabs(ana), std::fabs(num)});
-                if (rel > max_rel) { max_rel = rel; worst = span.name; wa = ana; wn = num; }
-                ++checked;
+        if (gpu_finite) {
+            for (const auto& span : sp.spans) {
+                if (span.sz <= 0) continue;
+                const int ns = std::min(span.sz, 4);
+                for (int k = 0; k < ns; ++k) {
+                    const int idx = (ns == 1) ? span.off
+                                              : span.off + (k * (span.sz - 1)) / (ns - 1);
+                    const double orig = Pd[idx];
+                    Pd[idx] = orig + eps; double lp = eval_cpu(Pd);
+                    Pd[idx] = orig - eps; double lm_v = eval_cpu(Pd);
+                    Pd[idx] = orig;
+                    const double num = (lp - lm_v) / (2.0 * eps);
+                    const double ana = G_gpu[idx];
+                    const double rel = (std::isfinite(ana) && std::isfinite(num))
+                                           ? std::fabs(ana - num) / std::max({1e-4, std::fabs(ana), std::fabs(num)})
+                                           : std::numeric_limits<double>::infinity();
+                    if (!(rel <= max_rel)) { max_rel = rel; worst = span.name; wa = ana; wn = num; }
+                    ++checked;
+                }
             }
+        } else {
+            max_rel = std::numeric_limits<double>::infinity();
         }
-        std::printf("  [GATE 3 GRAD S%2d  ] %d spans (%d params) | loss_diff=%.2e | max_rel=%.2e (%s: ana=%+.6f num=%+.6f)\n",
-                    tid, int(sp.spans.size()), checked, std::fabs(l_gpu[0] - l_cpu), max_rel, worst.c_str(), wa, wn);
-        if (max_rel > 2e-3 || std::fabs(l_gpu[0] - l_cpu) > 1e-4) ok = false;
+        const double loss_diff = std::fabs(double(l_gpu[0]) - l_cpu);
+        const bool g3_ok = gpu_finite && std::isfinite(l_cpu) && std::isfinite(loss_diff) &&
+                           std::isfinite(max_rel) && checked > 0 &&
+                           max_rel <= 2e-3 && loss_diff <= 1e-4;
+        std::printf("  [GATE 3 GRAD S%2d  ] %d spans (%d params) finite=%d | loss_diff=%.2e | max_rel=%.2e (%s: ana=%+.6f num=%+.6f) %s\n",
+                    tid, int(sp.spans.size()), checked, int(gpu_finite), loss_diff, max_rel,
+                    worst.c_str(), wa, wn, g3_ok ? "PASS" : "FAIL");
+        if (!g3_ok) ok = false;
     }
 
-    // Gate 4: Quick Q1.15 parity smoke test on 400-board probe if file exists
-    if (!val_path.empty()) {
-        std::ifstream tf(val_path);
-        if (tf.good()) {
-            auto val = LoadTier1(val_path);
+    // Gate 4: Q1.15/INT8 parity on the validated probe (real checkpoint if available).
+    {
+        bool g4 = true;
+        if (probe.empty() || probe.size() < 32) {
+            if (!probe.empty()) std::printf("  [GATE 4 Q15/INT8] FAIL: probe has %zu boards (<32)\n", probe.size());
+            g4 = false;
+        } else {
             V4Spec sp = V4Spec::Build(1);
-            auto P = sp.InitParams(11u);
-            RunQ15ParityV4(sp, P, val);
+            std::vector<float> P = sp.InitParams(11u);
+            bool real_ckpt = false;
+            try {
+                std::string cp = ckpt_path;
+                if (cp.empty() && FileExists("weights/marsv4_champion.mars"))
+                    cp = "weights/marsv4_champion.mars";
+                if (!cp.empty()) {
+                    sp = LoadV4Ckpt(cp, P, true);
+                    real_ckpt = true;
+                }
+            } catch (const std::exception& e) {
+                std::printf("  [GATE 4 Q15/INT8] FAIL loading checkpoint: %s\n", e.what());
+                g4 = false;
+            }
+            if (g4) {
+                Q15ParityRes r = RunQ15ParityV4(sp, P, probe);
+                const bool finite = std::isfinite(r.leg_fp32) && std::isfinite(r.top1_fp32) &&
+                                    std::isfinite(r.near_fp32) && std::isfinite(r.vals_fp32) &&
+                                    std::isfinite(r.mae_fp32) && std::isfinite(r.leg_q15) &&
+                                    std::isfinite(r.top1_q15) && std::isfinite(r.mae_q15) &&
+                                    std::isfinite(r.max_norm_err) && std::isfinite(r.leg_int8) &&
+                                    std::isfinite(r.top1_int8) && std::isfinite(r.mae_int8);
+                g4 = r.valid && finite && r.max_norm_err <= 1e-3 &&
+                     std::fabs(r.top1_fp32 - r.top1_q15) <= 5.0 &&
+                     std::fabs(r.top1_fp32 - r.top1_int8) <= 8.0 &&
+                     std::fabs(r.mae_fp32 - r.mae_q15) <= 0.5 &&
+                     std::fabs(r.mae_fp32 - r.mae_int8) <= 1.0;
+                if (real_ckpt) {
+                    g4 = g4 && r.leg_fp32 >= 95.0 && r.leg_q15 >= 95.0 && r.leg_int8 >= 95.0 &&
+                         r.top1_fp32 >= 25.0 && r.mae_fp32 <= 0.75;
+                }
+                std::printf("  [GATE 4 Q15/INT8] probe=%zu ckpt=%s valid=%d finite=%d max_norm_err=%.2e "
+                            "dTop1(q15/i8)=%.2f/%.2f dMAE=%.2f/%.2f %s\n",
+                            probe.size(), real_ckpt ? "real" : "init", int(r.valid), int(finite),
+                            r.max_norm_err, std::fabs(r.top1_fp32 - r.top1_q15),
+                            std::fabs(r.top1_fp32 - r.top1_int8),
+                            std::fabs(r.mae_fp32 - r.mae_q15), std::fabs(r.mae_fp32 - r.mae_int8),
+                            g4 ? "PASS" : "FAIL");
+            }
+        }
+        if (!g4) {
+            std::printf("  [GATE 4 Q15/INT8] FAIL\n");
+            ok = false;
         }
     }
 
     // Gate 5: Proposition 4 MP-2S Q=(P4 P4^T)^2 & Exact 12-FLOP Dyadic Halving S^2
+    // + actual optimizer Step integration, slot coverage, and one-sided H4 documentation.
     if (!cybernetics::VerifyMp2sAndDyadicGates(true)) ok = false;
+    if (!VerifyMp2sIntegrationAndSlots()) ok = false;
+
+    // Gate 6: Training-path kernel smoke test (TF32/MP/TC engine vs FP32 exact engine),
+    // exercising non-uniform sample weights and checking every loss/gradient is finite.
+    {
+        V4Spec sp = V4Spec::Build(4);
+        auto P = sp.InitParams(2024u);
+        CudaV4Engine eng_fp(sp, 8, 16, false);
+        CudaV4Engine eng_mp(sp, 8, 16, true);
+        eng_fp.UploadParams(P);
+        eng_mp.UploadParams(P);
+        const int B = 8;
+        std::vector<uint8_t> bd(B * 64);
+        std::vector<float> tpi(B * 65, 0.0f), lm(B * 65, 0.0f), tv(B), tm(B);
+        std::vector<float> pw(B), mw(B), vw(B);
+        for (int b = 0; b < B; ++b) {
+            const Othello8State& s = boards[size_t(b) % boards.size()];
+            PackBoardSym(s.my, s.opp, 0, &bd[b * 64]);
+            const uint64_t leg = s.LegalMask();
+            const int cnt = __builtin_popcountll(leg);
+            if (cnt == 0) { lm[b*65+64] = 1.0f; tpi[b*65+64] = 1.0f; }
+            else for (int sq = 0; sq < 64; ++sq) if (leg & (1ULL << sq)) {
+                lm[b*65+sq] = 1.0f; tpi[b*65+sq] = 1.0f / float(cnt);
+            }
+            tv[b] = -0.3f + 0.08f * b;
+            tm[b] = 0.25f - 0.07f * b;
+            pw[b] = 0.7f + 0.05f * b;
+            mw[b] = 0.9f + 0.03f * b;
+            vw[b] = 1.0f - 0.02f * b;
+        }
+        const float lam_leg = 0.10f, lam_val = 1.5f, lam_mar = 1.5f;
+        bool finite_ok = true;
+        auto l_fp = eng_fp.ForwardBackward(bd.data(), tpi.data(), lm.data(), tv.data(), tm.data(), B,
+                                           sp.K1, sp.K2, lam_leg, lam_val, lam_mar,
+                                           pw.data(), mw.data(), vw.data());
+        auto g_fp = eng_fp.DownloadGrads();
+        std::array<float, 5> l_mp{};
+        for (int rep = 0; rep < 3; ++rep) {
+            l_mp = eng_mp.ForwardBackward(bd.data(), tpi.data(), lm.data(), tv.data(), tm.data(), B,
+                                          sp.K1, sp.K2, lam_leg, lam_val, lam_mar,
+                                          pw.data(), mw.data(), vw.data());
+            if (!AllFiniteF(l_mp.data(), l_mp.size())) finite_ok = false;
+        }
+        auto g_mp = eng_mp.DownloadGrads();
+        finite_ok = finite_ok && AllFiniteF(l_fp.data(), l_fp.size()) &&
+                    AllFiniteFVec(g_fp) && AllFiniteFVec(g_mp);
+        double dot = 0.0, n1 = 0.0, n2 = 0.0;
+        for (size_t i = 0; i < g_fp.size() && i < g_mp.size(); ++i) {
+            dot += double(g_fp[i]) * double(g_mp[i]);
+            n1  += double(g_fp[i]) * double(g_fp[i]);
+            n2  += double(g_mp[i]) * double(g_mp[i]);
+        }
+        const double cos = (n1 > 1e-30 && n2 > 1e-30)
+                               ? dot / std::sqrt(n1 * n2)
+                               : std::numeric_limits<double>::quiet_NaN();
+        const double loss_diff = std::fabs(double(l_fp[0]) - double(l_mp[0]));
+        const bool same_shape = g_fp.size() == g_mp.size() && g_fp.size() == size_t(sp.total_params);
+        const bool g6_ok = finite_ok && same_shape && std::isfinite(cos) && std::isfinite(loss_diff) &&
+                           cos > 0.90 && loss_diff < 0.05;
+        std::printf("  [GATE 6 TRAIN-KERNELS] spec=%s MP/TC(use_tc_react=%d) finite=%d shape=%d "
+                    "cos=%.6f dLoss=%.2e %s\n",
+                    sp.name.c_str(), int(eng_mp.use_tc_react), int(finite_ok), int(same_shape),
+                    cos, loss_diff, g6_ok ? "PASS" : "FAIL");
+        if (!g6_ok) ok = false;
+    }
 
     std::printf(ok ? "[ALL L2_Mars GATES PASSED!]\n" : "[L2_Mars GATES FAILED!]\n");
     return ok;
@@ -8816,11 +9598,11 @@ static bool VerifyV4Gates(const std::string& val_path) {
 //   - `--opt mp2s` (default): MP-2S(p=1/4, rms_graft) + WSD 1-sqrt(q) cooling
 //   - `--opt adamw`: exact original Mars v4 AdamW + cosine reproduction
 // =============================================================================
-int marsv4_train_main(int argc, char** argv) {
+static int TrainMainImpl(int argc, char** argv) {
     using namespace marsv4_trainer;
 
     std::string mode           = "distill";
-    int         spec_id        = 4;  // Mars v4 H4 Synthesis (32,666 params = 63.80 KB Q1.15 / 31.90 KB INT8)
+    int         spec_id        = 4;  // Mars v4 H4 Synthesis (32,666 params; derived 63.80 KiB Q1.15 / 31.90 KiB INT8)
     std::string data_path      = "data/eg_master_v4_clean_v4.egd4";
     std::string extra_val_path = "data/val_l22_clean.egd4";
     std::string extra_val2_path= "";
@@ -8847,9 +9629,14 @@ int marsv4_train_main(int argc, char** argv) {
     float       close_boost    = 1.50f;
     float       precliff_wt    = 1.15f;
     uint32_t    seed           = 42u;
+    bool        extra_val_explicit = false, extra_val2_explicit = false, probe_explicit = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
+        auto need_val = [&]() -> const char* {
+            if (i + 1 >= argc) throw std::runtime_error("Missing value for option " + a);
+            return argv[++i];
+        };
         if (a == "--help" || a == "-h") {
             std::printf(
                 "Mars v4 Accelerated Trainer (TF32 Tensor Cores + MP-2S/WSD + AdamW)\n"
@@ -8858,7 +9645,7 @@ int marsv4_train_main(int argc, char** argv) {
                 "Options:\n"
                 "  --data <path.egd4>         Training dataset (default: data/eg_master_v4_clean_v4.egd4)\n"
                 "  --extra-val <path.egd4>    Extra held-out validation set (default: data/val_l22_clean.egd4)\n"
-                "  --extra-val2 <path.egd4>   Optional second validation set\n"
+                "  --extra-val2 <path.egd4>   Optional second validation set (evaluated in reports)\n"
                 "  --probe <path.bin>         400-board OOD probe (default: data/othello8_val_probe_400.bin)\n"
                 "  --opt mp2s|adamw           Optimizer: mp2s (fast, default) or adamw (baseline)\n"
                 "  --sched wsd|cos            LR schedule (default: wsd for mp2s, cos for adamw)\n"
@@ -8870,47 +9657,63 @@ int marsv4_train_main(int argc, char** argv) {
                 "  --wd <f>                   Weight decay (default: 0.01)\n"
                 "  --spec <1..4>              Mars v4 blueprint spec (default: 4 = H4 Synthesis)\n"
                 "  --seed <N>                 RNG seed (default: 42)\n"
-                "  --verify                   Run all 4 GPU verification gates (L0, D4, 128-loop, FP64 gradcheck)\n");
+                "  --verify                   Run all verification gates (L0, D4, 128-loop, FP64 gradcheck,\n"
+                "                             Q1.15/INT8 probe parity, MP-2S integration, training kernels)\n");
             return 0;
         }
         else if (a == "--verify") mode = "verify";
         else if (a == "--distill") mode = "distill";
-        else if (a == "--data" && i + 1 < argc)        data_path = argv[++i];
-        else if (a == "--extra-val" && i + 1 < argc)   extra_val_path = argv[++i];
-        else if (a == "--extra-val2" && i + 1 < argc)  extra_val2_path = argv[++i];
-        else if ((a == "--probe" || a == "--val") && i + 1 < argc) val_path = argv[++i];
-        else if ((a == "--out" || a == "--save") && i + 1 < argc)  out_path = argv[++i];
-        else if (a == "--ckpt" && i + 1 < argc)        ckpt_path = argv[++i];
-        else if (a == "--opt" && i + 1 < argc)         opt_name = argv[++i];
-        else if (a == "--sched" && i + 1 < argc)       sched_name = argv[++i];
-        else if (a == "--quench-start" && i + 1 < argc) wsd_quench = std::atof(argv[++i]);
-        else if (a == "--warmup-frac" && i + 1 < argc) wsd_warmup = std::atof(argv[++i]);
-        else if (a == "--mat-lr-mult" && i + 1 < argc) mat_lr_mult = std::atof(argv[++i]);
-        else if (a == "--rms-mult" && i + 1 < argc)    rms_mult = std::atof(argv[++i]);
-        else if (a == "--mp2s-refresh" && i + 1 < argc) mp2s_refresh = std::atoi(argv[++i]);
-        else if (a == "--spec" && i + 1 < argc)        spec_id = std::atoi(argv[++i]);
-        else if (a == "--k1" && i + 1 < argc)          k1_ov = std::atoi(argv[++i]);
-        else if (a == "--k2" && i + 1 < argc)          k2_ov = std::atoi(argv[++i]);
-        else if (a == "--epochs" && i + 1 < argc)      epochs = std::max(1, std::atoi(argv[++i]));
-        else if ((a == "--batch" || a == "--bs") && i + 1 < argc) batch_size = std::max(32, std::atoi(argv[++i]));
-        else if (a == "--lr" && i + 1 < argc)          lr_max = std::atof(argv[++i]);
-        else if (a == "--lr-min" && i + 1 < argc)      lr_min = std::atof(argv[++i]);
-        else if (a == "--wd" && i + 1 < argc)          wd = std::atof(argv[++i]);
-        else if (a == "--temp" && i + 1 < argc)        temp_start = std::atof(argv[++i]);
-        else if (a == "--temp-end" && i + 1 < argc)    temp_end = std::atof(argv[++i]);
-        else if (a == "--vscale" && i + 1 < argc)      vscale = std::atof(argv[++i]);
-        else if (a == "--close-boost" && i + 1 < argc) close_boost = std::atof(argv[++i]);
-        else if (a == "--precliff-wt" && i + 1 < argc) precliff_wt = std::atof(argv[++i]);
-        else if (a == "--solver-wt")                   use_solver_wt = true;
-        else if (a == "--swa-tail" && i + 1 < argc)    swa_tail_ov = std::atoi(argv[++i]);
-        else if (a == "--seed" && i + 1 < argc)        seed = uint32_t(std::atoi(argv[++i]));
+        else if (a == "--solver-wt") use_solver_wt = true;
+        else if (a == "--data") { data_path = need_val(); if (data_path.empty()) throw std::runtime_error("--data requires a non-empty path"); }
+        else if (a == "--extra-val") { extra_val_path = need_val(); extra_val_explicit = true; if (extra_val_explicit && extra_val_path.empty()) throw std::runtime_error("--extra-val requires a non-empty path"); }
+        else if (a == "--extra-val2") { extra_val2_path = need_val(); extra_val2_explicit = true; if (extra_val2_path.empty()) throw std::runtime_error("--extra-val2 requires a non-empty path"); }
+        else if (a == "--probe" || a == "--val") { val_path = need_val(); probe_explicit = true; if (val_path.empty()) throw std::runtime_error("--probe requires a non-empty path"); }
+        else if (a == "--out" || a == "--save") out_path = need_val();
+        else if (a == "--ckpt") ckpt_path = need_val();
+        else if (a == "--opt") opt_name = need_val();
+        else if (a == "--sched") sched_name = need_val();
+        else if (a == "--quench-start") wsd_quench = ParseFloatStrict(need_val(), "--quench-start", 0.0, 1.0, false, true);
+        else if (a == "--warmup-frac") wsd_warmup = ParseFloatStrict(need_val(), "--warmup-frac", 0.0, 1.0, true, false);
+        else if (a == "--mat-lr-mult") mat_lr_mult = ParseFloatStrict(need_val(), "--mat-lr-mult", 0.0, 1000.0, false, true);
+        else if (a == "--rms-mult") rms_mult = ParseFloatStrict(need_val(), "--rms-mult", 0.0, 1000.0, false, true);
+        else if (a == "--mp2s-refresh") mp2s_refresh = int(ParseIntStrict(need_val(), "--mp2s-refresh", 1, 1000000000));
+        else if (a == "--spec") spec_id = int(ParseIntStrict(need_val(), "--spec", 1, 4));
+        else if (a == "--k1") k1_ov = int(ParseIntStrict(need_val(), "--k1", 1, kMaxK));
+        else if (a == "--k2") k2_ov = int(ParseIntStrict(need_val(), "--k2", 1, kMaxK));
+        else if (a == "--epochs") epochs = int(ParseIntStrict(need_val(), "--epochs", 1, 1000000));
+        else if (a == "--batch" || a == "--bs") batch_size = int(ParseIntStrict(need_val(), a.c_str(), 1, 65536));
+        else if (a == "--lr") lr_max = ParseFloatStrict(need_val(), "--lr", 0.0, 100.0, false, true);
+        else if (a == "--lr-min") lr_min = ParseFloatStrict(need_val(), "--lr-min", 0.0, 100.0, false, true);
+        else if (a == "--wd") wd = ParseFloatStrict(need_val(), "--wd", 0.0, 100.0, true, true);
+        else if (a == "--temp") temp_start = ParseFloatStrict(need_val(), "--temp", 0.0, 1000.0, false, true);
+        else if (a == "--temp-end") temp_end = ParseFloatStrict(need_val(), "--temp-end", 0.0, 1000.0, false, true);
+        else if (a == "--vscale") vscale = ParseFloatStrict(need_val(), "--vscale", 0.0, 1000.0, false, true);
+        else if (a == "--close-boost") close_boost = ParseFloatStrict(need_val(), "--close-boost", 0.0, 1000.0, false, true);
+        else if (a == "--precliff-wt") precliff_wt = ParseFloatStrict(need_val(), "--precliff-wt", 0.0, 1000.0, false, true);
+        else if (a == "--swa-tail") swa_tail_ov = int(ParseIntStrict(need_val(), "--swa-tail", 1, 1000000));
+        else if (a == "--seed") seed = ParseU32Strict(need_val(), "--seed");
+        else throw std::runtime_error("Unknown option: " + a);
     }
 
+    if (opt_name != "mp2s" && opt_name != "adamw")
+        throw std::runtime_error("Invalid --opt '" + opt_name + "' (expected mp2s or adamw)");
+    if (sched_name.empty()) sched_name = (opt_name == "mp2s") ? "wsd" : "cos";
+    if (sched_name != "wsd" && sched_name != "cos")
+        throw std::runtime_error("Invalid --sched '" + sched_name + "' (expected wsd or cos)");
+    if (!IsTrainingSpecId(spec_id))
+        throw std::runtime_error("Invalid --spec " + std::to_string(spec_id) + " (training allows 1..4)");
+    if (lr_min > lr_max)
+        throw std::runtime_error("--lr-min must not exceed --lr");
+    if (wsd_warmup > 0.0f && wsd_warmup >= wsd_quench)
+        throw std::runtime_error("--warmup-frac must be smaller than --quench-start");
+    if (k1_ov > 0 && k2_ov > 0 && k1_ov + k2_ov > kMaxK)
+        throw std::runtime_error("--k1 + --k2 must be <= " + std::to_string(kMaxK));
+    (void)extra_val2_explicit;
+
     InitV4GeoTables();
-    if (mode == "verify") return VerifyV4Gates(val_path) ? 0 : 1;
+    if (mode == "verify") return VerifyV4Gates(val_path, ckpt_path) ? 0 : 1;
 
     const bool use_mp2s = (opt_name == "mp2s");
-    if (sched_name.empty()) sched_name = use_mp2s ? "wsd" : "cos";
     const bool use_wsd = (sched_name == "wsd");
 
     // Derive clean stem for companion _best.mars while saving final SWA directly to out_path
@@ -8924,26 +9727,61 @@ int marsv4_train_main(int argc, char** argv) {
 
     auto all_data = LoadDistillV4(data_path);
     const int N_all = int(all_data.size());
+    if (N_all <= 500)
+        throw std::runtime_error("Dataset too small: N_all=" + std::to_string(N_all) +
+                                 " (need > 500 records so N_tr > 500 is nonempty after the val split)");
     const int N_val = std::min(4000, std::max(500, N_all / 20));
     const int N_tr  = N_all - N_val;
+    if (N_val <= 0 || N_tr <= 0)
+        throw std::runtime_error("Invalid dataset split: N_all=" + std::to_string(N_all) +
+                                 " N_val=" + std::to_string(N_val) + " N_tr=" + std::to_string(N_tr));
+    if (N_tr < batch_size)
+        throw std::runtime_error("Training split too small: N_tr=" + std::to_string(N_tr) +
+                                 " < batch_size=" + std::to_string(batch_size));
+    const int steps_ep = N_tr / batch_size;
+    const int dropped_remainder = N_tr - steps_ep * batch_size;
     std::vector<DistillSampleV4> val_data(all_data.begin() + N_tr, all_data.end());
     all_data.resize(size_t(N_tr));
 
-    std::vector<DistillSampleV4> extra_val_data;
+    std::vector<DistillSampleV4> extra_val_data, extra_val2_data;
     if (!extra_val_path.empty()) {
-        std::ifstream xf(extra_val_path);
-        if (xf.good()) extra_val_data = LoadDistillV4(extra_val_path);
+        std::string missing;
+        if (!CsvPathsExist(extra_val_path, &missing)) {
+            if (extra_val_explicit)
+                throw std::runtime_error("--extra-val file not found: " + missing + " (in '" + extra_val_path + "')");
+            std::printf("[WARN] default extra-val path not found: %s (skipping)\n", missing.c_str());
+        } else {
+            extra_val_data = LoadDistillV4(extra_val_path);
+        }
     }
-    const int N_xval = int(extra_val_data.size());
+    if (!extra_val2_path.empty()) {
+        std::string missing;
+        if (!CsvPathsExist(extra_val2_path, &missing)) {
+            throw std::runtime_error("--extra-val2 file not found: " + missing + " (in '" + extra_val2_path + "')");
+        }
+        extra_val2_data = LoadDistillV4(extra_val2_path);
+    }
+    const int N_xval  = int(extra_val_data.size());
+    const int N_xval2 = int(extra_val2_data.size());
+
+    PrintLabelCoverage("train", all_data);
+    PrintLabelCoverage("val", val_data);
+    if (N_xval > 0) PrintLabelCoverage("xval", extra_val_data);
+    if (N_xval2 > 0) PrintLabelCoverage("xval2", extra_val2_data);
 
     V4Spec sp = V4Spec::Build(spec_id);
-    std::vector<float> P = ckpt_path.empty()
-        ? sp.InitParams(seed)
-        : ([&]{ std::vector<float> t; sp = LoadV4Ckpt(ckpt_path, t); return t; })();
+    std::vector<float> P;
+    if (ckpt_path.empty()) {
+        P = sp.InitParams(seed);
+    } else {
+        sp = LoadV4Ckpt(ckpt_path, P, false);
+    }
     if (k1_ov > 0) sp.K1 = k1_ov;
     if (k2_ov > 0) sp.K2 = k2_ov;
+    ValidateV4SpecForUse(sp, "training configuration");
+    CheckFiniteVec(P, "Initial parameters");
 
-    CudaV4Engine eng(sp, std::max(batch_size, 1024), 16, true);
+    CudaV4Engine eng(sp, std::max(batch_size, 1024), kMaxK, true);
     eng.UploadParams(P);
 
     cybernetics::Mp2sHybridOptimizer mp2s_opt;
@@ -8954,12 +9792,17 @@ int marsv4_train_main(int argc, char** argv) {
         mp2s_opt.Init(sp.total_params, dec_mask, mat_list, 160);
         mp2s_opt.mat_lr_mult   = double(mat_lr_mult);
         mp2s_opt.rms_mult      = double(rms_mult);
-        mp2s_opt.refresh_every = std::max(1, mp2s_refresh);
-        int m_params = 0;
+        mp2s_opt.refresh_every = mp2s_refresh;  // validated >= 1
+        int m_params = 0, one_sided = 0;
         for (auto flag : mp2s_opt.is_matrix_param) m_params += int(flag);
+        for (const auto& sl : mp2s_opt.mat_slots) if (!sl.use_L || !sl.use_R) ++one_sided;
         std::printf("  [OPT MP-2S(p=1/4, rms_graft)] %zu matrix slots (%d/%d params = %.1f%%) | rms_mult=%.2f mat_lr=%.2fx refresh=%d | sched=%s(quench=%.2f)\n",
                     mp2s_opt.mat_slots.size(), m_params, sp.total_params, 100.0 * m_params / sp.total_params,
                     rms_mult, mat_lr_mult, mp2s_refresh, sched_name.c_str(), wsd_quench);
+        if (one_sided > 0) {
+            std::printf("  [OPT MP-2S] NOTE: %d matrix slot(s) exceed max_precond_dim=160 and use documented one-sided preconditioning (use_R/use_L=false)\n",
+                        one_sided);
+        }
     } else {
         std::printf("  [OPT AdamW] lr=%.4f->%.1e wd=%.3f | sched=%s | TF32=ON\n",
                     lr_max, lr_min, wd, sched_name.c_str());
@@ -8970,19 +9813,28 @@ int marsv4_train_main(int argc, char** argv) {
     std::printf("MARS v4 TRAINING: %s | %d params (%.2f KB Q1.15 / %.2f KB INT8) | K=%d+%d+Km%d\n",
                 sp.name.c_str(), sp.total_params, sp.total_params * 2.0 / 1024.0, sp.total_params / 1024.0,
                 sp.K1, sp.K2, sp.Km);
-    std::printf("  Dataset: %d train + %d val%s | ep=%d B=%d lr=%.4f->%.1e wd=%.3f T=%.2f->%.2f vscale=%.2f\n",
+    std::printf("  Dataset: %d train + %d val%s%s | ep=%d B=%d lr=%.4f->%.1e wd=%.3f T=%.2f->%.2f vscale=%.2f\n",
                 N_tr, N_val,
                 N_xval > 0 ? (" + " + std::to_string(N_xval) + " extra_val").c_str() : "",
+                N_xval2 > 0 ? (" + " + std::to_string(N_xval2) + " extra_val2").c_str() : "",
                 epochs, batch_size, lr_max, lr_min, wd, temp_start, temp_end, vscale);
+    std::printf("  Split: N_all=%d -> N_tr=%d N_val=%d | batches/epoch=%d x %d = %d used, %d remainder unused per epoch | seed=%u\n",
+                N_all, N_tr, N_val, steps_ep, batch_size, steps_ep * batch_size, dropped_remainder, seed);
+    std::printf("  Data: %s%s%s\n", data_path.c_str(),
+                N_xval > 0 ? (" | xval=" + extra_val_path).c_str() : "",
+                N_xval2 > 0 ? (" | xval2=" + extra_val2_path).c_str() : "");
     std::printf("=====================================================================================================\n");
     std::fflush(stdout);
 
-    std::mt19937 rng(seed ^ 0xD157111u);
+    DetRng perm_rng(uint64_t(seed) ^ 0xD157111ULL);
     std::vector<int> perm(static_cast<size_t>(N_tr));
     std::iota(perm.begin(), perm.end(), 0);
 
-    const int steps_ep  = std::max(1, N_tr / batch_size);
-    const int tot_steps = epochs * steps_ep;
+    const int64_t tot_steps64 = int64_t(epochs) * int64_t(steps_ep);
+    if (tot_steps64 > int64_t(std::numeric_limits<int>::max()))
+        throw std::runtime_error("epochs * steps_per_epoch overflows int32: " +
+                                 std::to_string(tot_steps64));
+    const int tot_steps = int(tot_steps64);
     const int warm_st   = std::min(std::max(1, tot_steps / 20), 15 * steps_ep);
     const float warm_frac = float(warm_st) / float(std::max(1, tot_steps));
     const int swa_tail  = (swa_tail_ov > 0) ? swa_tail_ov : std::min(15, std::max(1, epochs / 10));
@@ -8990,34 +9842,58 @@ int marsv4_train_main(int argc, char** argv) {
 
     std::vector<uint8_t> bds(static_cast<size_t>(batch_size) * 64);
     std::vector<float> tpi(static_cast<size_t>(batch_size) * 65), lm(static_cast<size_t>(batch_size) * 65);
+    std::vector<float> pmask(static_cast<size_t>(batch_size) * 65);
     std::vector<float> tv(static_cast<size_t>(batch_size)), tm(static_cast<size_t>(batch_size));
     std::vector<float> pw(static_cast<size_t>(batch_size), 1.0f), vw(static_cast<size_t>(batch_size), 1.0f), mw(static_cast<size_t>(batch_size), 1.0f);
     std::vector<std::vector<float>> swa;
 
     const int N_tr_eval = std::min(N_val, N_tr);
-    std::vector<uint8_t> vbds(static_cast<size_t>(N_val) * 64), tbds(static_cast<size_t>(N_tr_eval) * 64), xvbds(static_cast<size_t>(N_xval) * 64);
+    if (N_tr_eval <= 0)
+        throw std::runtime_error("Validation slice would be empty: N_tr=" + std::to_string(N_tr));
+    std::vector<uint8_t> vbds(static_cast<size_t>(N_val) * 64), tbds(static_cast<size_t>(N_tr_eval) * 64);
+    std::vector<uint8_t> xvbds(static_cast<size_t>(N_xval) * 64), x2vbds(static_cast<size_t>(N_xval2) * 64);
     for (int i = 0; i < N_val; ++i) PackBoardSym(val_data[i].my, val_data[i].opp, 0, &vbds[size_t(i) * 64]);
-    for (int i = 0; i < N_tr_eval; ++i) PackBoardSym(all_data[size_t(i) * size_t(N_tr) / size_t(N_tr_eval)].my,
-                                                     all_data[size_t(i) * size_t(N_tr) / size_t(N_tr_eval)].opp, 0, &tbds[size_t(i) * 64]);
+    for (int i = 0; i < N_tr_eval; ++i) {
+        const size_t idx = size_t(i) * size_t(N_tr) / size_t(N_tr_eval);
+        PackBoardSym(all_data[idx].my, all_data[idx].opp, 0, &tbds[size_t(i) * 64]);
+    }
     for (int i = 0; i < N_xval; ++i) PackBoardSym(extra_val_data[i].my, extra_val_data[i].opp, 0, &xvbds[size_t(i) * 64]);
+    for (int i = 0; i < N_xval2; ++i) PackBoardSym(extra_val2_data[i].my, extra_val2_data[i].opp, 0, &x2vbds[size_t(i) * 64]);
 
     struct VR { double top1, w2, drop, vals, mae, score; };
-    auto eval_slice = [&](const uint8_t* packed_bds, int count, const std::vector<DistillSampleV4>& vec, bool strided) {
+    auto eval_slice = [&](const uint8_t* packed_bds, int count, const std::vector<DistillSampleV4>& vec,
+                          bool strided) -> VR {
+        if (count <= 0) return VR{0.0, 0.0, 0.0, 0.0, 0.0, -1e30};
+        if (!packed_bds || vec.empty())
+            throw std::runtime_error("eval_slice called with invalid datasets");
         std::vector<float> vlgs(static_cast<size_t>(count) * 65), vvs(static_cast<size_t>(count)), vms(static_cast<size_t>(count));
         eng.EvalBatch(packed_bds, count, sp.K1, sp.K2, vlgs.data(), vvs.data(), vms.data());
-        int t1 = 0, w2 = 0, vs_ok = 0, vn = 0;
+        if (!AllFiniteFVec(vlgs) || !AllFiniteFVec(vvs) || !AllFiniteFVec(vms))
+            throw std::runtime_error("Non-finite model output during evaluation");
+        int t1 = 0, w2 = 0, vs_ok = 0, vn = 0, scored = 0;
         double dmae = 0.0, ddrop = 0.0;
         for (int i = 0; i < count; ++i) {
-            const auto& sm = strided ? vec[size_t(i) * size_t(N_tr) / size_t(count)] : vec[size_t(i)];
+            const size_t idx = strided ? (size_t(i) * vec.size() / size_t(count)) : size_t(i);
+            if (idx >= vec.size()) throw std::runtime_error("eval_slice index out of bounds");
+            const auto& sm = vec[idx];
             const uint64_t leg = LegalMovesBitboard(sm.my, sm.opp);
+            if (!leg) throw std::runtime_error("Terminal distill record unsupported in eval_slice");
             const float* lg = &vlgs[size_t(i) * 65];
-            int bsq = -1; float bv = -1e30f;
-            for (int sq = 0; sq < 64; ++sq) if ((leg & (1ULL << sq)) && lg[sq] > bv) { bv = lg[sq]; bsq = sq; }
-            if (bsq >= 0 && sm.move_score[bsq] > -120) {
-                const int gap = int(sm.best_score) - int(sm.move_score[bsq]);
-                if (gap <= 0) ++t1;
-                if (gap <= 2) ++w2;
-                ddrop += std::max(0, gap);
+            ++scored;
+            int bsq = -1; float bv = 0.0f;
+            for (int sq = 0; sq < 64; ++sq)
+                if ((leg & (1ULL << sq)) && (bsq < 0 || lg[sq] > bv)) { bv = lg[sq]; bsq = sq; }
+            if (bsq >= 0) {
+                const int chosen = int(sm.move_score[size_t(bsq)]);
+                if (chosen > -120) {
+                    const int gap = std::max(0, int(sm.best_score) - chosen);
+                    if (gap == 0) ++t1;
+                    if (gap <= 2) ++w2;
+                    ddrop += double(gap);
+                } else {
+                    // Unlabeled legal choice: conservative (never a hit, worst-case drop), never silently 0.
+                    ddrop += double(std::max(0, int(sm.best_score) + 64));
+                }
             }
             dmae += std::fabs(double(vms[size_t(i)]) * 64.0 - double(sm.best_score));
             if (std::abs(int(sm.best_score)) >= 2) {
@@ -9025,8 +9901,12 @@ int marsv4_train_main(int argc, char** argv) {
                 if ((vvs[size_t(i)] > 0) == (sm.best_score > 0)) ++vs_ok;
             }
         }
-        double tp = 100.0 * t1 / count, w2p = 100.0 * w2 / count, dp = ddrop / count;
-        double vsp = 100.0 * vs_ok / std::max(1, vn), maep = dmae / count;
+        const double denom = double(std::max(1, scored));
+        const double tp = 100.0 * double(t1) / denom;
+        const double w2p = 100.0 * double(w2) / denom;
+        const double dp = ddrop / denom;
+        const double vsp = 100.0 * double(vs_ok) / double(std::max(1, vn));
+        const double maep = dmae / double(std::max(1, count));
         return VR{tp, w2p, dp, vsp, maep, tp + 2.0 * vsp - 10.0 * dp - 3.0 * maep};
     };
 
@@ -9035,11 +9915,12 @@ int marsv4_train_main(int argc, char** argv) {
     double best_score = -1e30;
 
     for (int ep = 1; ep <= epochs; ++ep) {
-        std::shuffle(perm.begin(), perm.end(), rng);
+        DeterministicShuffle(perm, perm_rng);
         const float prog_ep = (epochs > 1) ? float(ep - 1) / float(epochs - 1) : 1.0f;
         const float cur_temp = temp_end + 0.5f * (temp_start - temp_end) * (1.0f + std::cos(3.14159265f * prog_ep));
         const auto et0 = std::chrono::steady_clock::now();
         float last_lr = lr_max;
+        float ep_last_loss = 0.0f;
 
         for (int s = 0; s < steps_ep; ++s) {
             ++gstep;
@@ -9061,28 +9942,46 @@ int marsv4_train_main(int argc, char** argv) {
                 PackBoardSym(sm.my, sm.opp, sym, &bds[size_t(b) * 64]);
                 float* tpib = &tpi[size_t(b) * 65];
                 float* lmb  = &lm[size_t(b) * 65];
+                float* pmb  = &pmask[size_t(b) * 65];
                 std::memset(tpib, 0, 65 * 4);
                 std::memset(lmb,  0, 65 * 4);
+                // Default: all 65 logits (illegal squares + pass) stay in the KL softmax with target 0.
+                for (int j = 0; j < 65; ++j) pmb[j] = 1.0f;
                 const uint64_t leg = LegalMovesBitboard(sm.my, sm.opp);
                 if (leg == 0) {
+                    // Terminal records are rejected by LoadDistillV4; keep a defensive pass target only.
                     lmb[64] = 1.0f; tpib[64] = 1.0f;
                 } else {
                     float mx = -128.0f;
                     uint64_t m = leg;
-                    while (m) { int sq = __builtin_ctzll(m); m &= m - 1; if (sm.move_score[sq] > -120) mx = std::max(mx, float(sm.move_score[sq])); }
+                    while (m) {
+                        const int sq = __builtin_ctzll(m); m &= m - 1;
+                        const int ms = int(sm.move_score[size_t(sq)]);
+                        if (ms > -120) mx = std::max(mx, float(ms));
+                    }
                     float psum = 0.0f;
                     m = leg;
                     while (m) {
                         const int sq = __builtin_ctzll(m); m &= m - 1;
                         const int msq = D4MapSq(sym, sq);
+                        // Legality BCE target is every legal square; only unlabeled legal moves leave the policy softmax.
                         lmb[msq] = 1.0f;
-                        const float e = (sm.move_score[sq] > -120) ? std::exp((float(sm.move_score[sq]) - mx) / cur_temp) : 0.0f;
+                        const int ms = int(sm.move_score[size_t(sq)]);
+                        if (ms <= -120) { pmb[msq] = 0.0f; continue; }
+                        const float e = std::exp((float(ms) - mx) / cur_temp);
                         tpib[msq] = e; psum += e;
                     }
                     if (psum > 0.0f) {
                         const float inv = 1.0f / psum;
                         m = leg;
-                        while (m) { const int sq = __builtin_ctzll(m); m &= m - 1; tpib[D4MapSq(sym, sq)] *= inv; }
+                        while (m) {
+                            const int sq = __builtin_ctzll(m); m &= m - 1;
+                            if (int(sm.move_score[size_t(sq)]) <= -120) continue;
+                            tpib[D4MapSq(sym, sq)] *= inv;
+                        }
+                    } else {
+                        // Validated nonterminal records always have a labeled legal move.
+                        lmb[64] = 1.0f; tpib[64] = 1.0f;
                     }
                 }
                 tv[size_t(b)] = std::tanh(float(sm.best_score) / vscale);
@@ -9099,38 +9998,73 @@ int marsv4_train_main(int argc, char** argv) {
                 }
             }
 
-            (void)eng.ForwardBackward(bds.data(), tpi.data(), lm.data(), tv.data(), tm.data(),
-                                      batch_size, sp.K1, sp.K2, 0.10f, 1.5f, 1.5f,
-                                      use_wt ? pw.data() : nullptr,
-                                      use_wt ? mw.data() : nullptr,
-                                      use_wt ? vw.data() : nullptr);
+            auto fb_loss = eng.ForwardBackward(bds.data(), tpi.data(), lm.data(), tv.data(), tm.data(),
+                                               batch_size, sp.K1, sp.K2, 0.10f, 1.5f, 1.5f,
+                                               use_wt ? pw.data() : nullptr,
+                                               use_wt ? mw.data() : nullptr,
+                                               use_wt ? vw.data() : nullptr,
+                                               pmask.data());
+            for (int li = 0; li < 5; ++li) {
+                if (!std::isfinite(fb_loss[li]))
+                    throw std::runtime_error("Non-finite training loss component " + std::to_string(li) +
+                                             " at epoch " + std::to_string(ep) + " step " + std::to_string(s));
+            }
+            ep_last_loss = fb_loss[0];
             if (use_mp2s) {
                 auto h_G = eng.DownloadGrads();
-                mp2s_opt.Step(h_P_cur.data(), h_G.data(), lr, wd, 1.0f);
+                CheckFiniteVec(h_G, "MP-2S gradient");
+                CheckFiniteVec(h_P_cur, "MP-2S parameters before Step");
+                try {
+                    mp2s_opt.Step(h_P_cur.data(), h_G.data(), lr, wd, 1.0f);
+                } catch (const std::exception& e) {
+                    throw std::runtime_error(std::string("MP-2S Step failed at epoch ") +
+                                             std::to_string(ep) + ": " + e.what());
+                }
+                CheckFiniteVec(h_P_cur, "MP-2S parameters after Step");
                 eng.UploadParams(h_P_cur, false);
             } else {
+                auto h_G = eng.DownloadGrads();
+                CheckFiniteVec(h_G, "AdamW gradient");
                 eng.AdamWStep(lr, wd, 1.0f);
+                auto h_P = eng.DownloadParams();
+                CheckFiniteVec(h_P, "AdamW parameters after Step");
             }
         }
         const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - et0).count();
-        if (ep > epochs - swa_tail) swa.push_back(eng.DownloadParams());
+        if (ep > epochs - swa_tail) {
+            auto snap = eng.DownloadParams();
+            CheckFiniteVec(snap, "SWA snapshot");
+            swa.push_back(std::move(snap));
+        }
         const int eval_every = (epochs <= 10) ? 1 : ((epochs > 120) ? 10 : 5);
         if (ep == 1 || ep == 5 || ep % eval_every == 0 || ep == epochs) {
             auto vr = eval_slice(vbds.data(), N_val, val_data, false);
             auto tr = eval_slice(tbds.data(), N_tr_eval, all_data, true);
+            if (!std::isfinite(vr.score) || !std::isfinite(tr.score))
+                throw std::runtime_error("Non-finite evaluation score at epoch " + std::to_string(ep));
             bool is_best = false;
             if (vr.score > best_score) {
                 best_score = vr.score;
                 is_best = true;
-                if (!out_stem.empty()) SaveV4Ckpt(out_stem + "_best.mars", sp, eng.DownloadParams());
+                if (!out_stem.empty()) {
+                    auto Pbest = eng.DownloadParams();
+                    CheckFiniteVec(Pbest, "Best checkpoint parameters");
+                    SaveV4CkptAtomic(out_stem + "_best.mars", sp, Pbest);
+                }
             }
-            std::printf("  [ep %3d/%3d | %4.1fs | lr=%.1e T=%.2f] Tr(T1=%4.1f%% MAE=%.2fd) | Val(%d): Top1=%5.1f%% <=2d=%5.1f%% Drop=%.2fd ValS=%5.1f%% MAE=%.2fd (Gap=%.2fd)%s\n",
-                        ep, epochs, dt, last_lr, cur_temp, tr.top1, tr.mae,
+            std::printf("  [ep %3d/%3d | %4.1fs | lr=%.1e T=%.2f L=%.4f] Tr(T1=%4.1f%% MAE=%.2fd) | Val(%d): Top1=%5.1f%% <=2d=%5.1f%% Drop=%.2fd ValS=%5.1f%% MAE=%.2fd (Gap=%.2fd)%s\n",
+                        ep, epochs, dt, last_lr, cur_temp, ep_last_loss, tr.top1, tr.mae,
                         N_val, vr.top1, vr.w2, vr.drop, vr.vals, vr.mae, vr.mae - tr.mae, is_best ? " *BEST*" : "");
-            if (N_xval > 0 && (ep % 20 == 0 || ep == epochs)) {
+            const bool eval_x = (ep % 20 == 0 || ep == epochs);
+            if (eval_x && N_xval > 0) {
                 auto xv = eval_slice(xvbds.data(), N_xval, extra_val_data, false);
                 std::printf("    [ExtraVal(%d) ep %3d] Top1=%5.1f%% <=2d=%5.1f%% Drop=%.2fd ValS=%5.1f%% MAE=%.2fd\n",
                             N_xval, ep, xv.top1, xv.w2, xv.drop, xv.vals, xv.mae);
+            }
+            if (eval_x && N_xval2 > 0) {
+                auto xv2 = eval_slice(x2vbds.data(), N_xval2, extra_val2_data, false);
+                std::printf("    [ExtraVal2(%d) ep %3d] Top1=%5.1f%% <=2d=%5.1f%% Drop=%.2fd ValS=%5.1f%% MAE=%.2fd\n",
+                            N_xval2, ep, xv2.top1, xv2.w2, xv2.drop, xv2.vals, xv2.mae);
             }
             std::fflush(stdout);
         }
@@ -9138,10 +10072,16 @@ int marsv4_train_main(int argc, char** argv) {
 
     const double wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::vector<float> P_final = eng.DownloadParams();
+    CheckFiniteVec(P_final, "Final parameters");
     if (!swa.empty()) {
         std::vector<float> P_swa(size_t(sp.total_params), 0.0f);
-        for (const auto& c : swa) for (size_t i = 0; i < P_swa.size(); ++i) P_swa[i] += c[i] / float(swa.size());
-        P_final = P_swa;
+        for (const auto& c : swa) {
+            if (c.size() != P_swa.size()) throw std::runtime_error("SWA snapshot size mismatch");
+            CheckFiniteVec(c, "SWA snapshot");
+            for (size_t i = 0; i < P_swa.size(); ++i) P_swa[i] += c[i] / float(swa.size());
+        }
+        CheckFiniteVec(P_swa, "SWA averaged parameters");
+        P_final = std::move(P_swa);
         eng.UploadParams(P_final, false);
         auto vs = eval_slice(vbds.data(), N_val, val_data, false);
         std::printf("  [SWA-%02d     ] Val(%d): Top1=%5.1f%% <=2d=%5.1f%% Drop=%.2fd ValS=%5.1f%% MAE=%.2fd\n",
@@ -9151,16 +10091,43 @@ int marsv4_train_main(int argc, char** argv) {
             std::printf("  [SWA-%02d XVAL] ExtraVal(%d): Top1=%5.1f%% <=2d=%5.1f%% Drop=%.2fd ValS=%5.1f%% MAE=%.2fd\n",
                         int(swa.size()), N_xval, xvs.top1, xvs.w2, xvs.drop, xvs.vals, xvs.mae);
         }
+        if (N_xval2 > 0) {
+            auto xvs2 = eval_slice(x2vbds.data(), N_xval2, extra_val2_data, false);
+            std::printf("  [SWA-%02d XV2 ] ExtraVal2(%d): Top1=%5.1f%% <=2d=%5.1f%% Drop=%.2fd ValS=%5.1f%% MAE=%.2fd\n",
+                        int(swa.size()), N_xval2, xvs2.top1, xvs2.w2, xvs2.drop, xvs2.vals, xvs2.mae);
+        }
     }
     if (!out_final.empty()) {
-        SaveV4Ckpt(out_final, sp, P_final);
+        CheckFiniteVec(P_final, "Final parameters before save");
+        SaveV4CkptAtomic(out_final, sp, P_final);
         std::printf("  [SAVED] %s (%d params = %.2f KB Q1.15 / %.2f KB INT8)\n",
                     out_final.c_str(), sp.total_params, sp.total_params * 2.0 / 1024.0, sp.total_params / 1024.0);
     }
     if (!val_path.empty()) {
-        std::ifstream vf(val_path);
-        if (vf.good()) RunQ15ParityV4(sp, P_final, LoadTier1(val_path));
+        if (!FileExists(val_path)) {
+            if (probe_explicit)
+                throw std::runtime_error("--probe file not found: " + val_path);
+            std::printf("[WARN] default probe file not found: %s (skipping final parity report)\n", val_path.c_str());
+        } else {
+            auto pv = LoadTier1(val_path);
+            auto pr = RunQ15ParityV4(sp, P_final, pv);
+            const bool finite = std::isfinite(pr.leg_fp32) && std::isfinite(pr.top1_fp32) &&
+                                std::isfinite(pr.mae_fp32) && std::isfinite(pr.max_norm_err) &&
+                                std::isfinite(pr.top1_q15) && std::isfinite(pr.mae_q15) &&
+                                std::isfinite(pr.top1_int8) && std::isfinite(pr.mae_int8);
+            if (!pr.valid || !finite)
+                throw std::runtime_error("Final Q1.15/INT8 parity produced non-finite metrics");
+        }
     }
     std::printf("[TRAIN DONE in %.1fs (%.2fs/epoch)]\n", wall_sec, wall_sec / double(std::max(1, epochs)));
     return 0;
+}
+
+int marsv4_train_main(int argc, char** argv) {
+    try {
+        return TrainMainImpl(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[TRAIN ERROR] %s\n", e.what());
+        return 1;
+    }
 }

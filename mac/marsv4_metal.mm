@@ -2,8 +2,13 @@
 // Mars v4 — Apple Silicon Metal 3.1 GPU-MCTS + ARM64 NEON Exact Endgame Solver
 //
 // Self-contained macOS/Apple Silicon engine living in mac/ alongside src/.
-// Uses runtime Metal 3.1 shader compilation (zero Xcode MetalToolchain download
-// required) + unified shared memory (MTLResourceStorageModeShared).
+// Uses runtime Metal shader compilation (MSL 3.1 on macOS 14+, MSL 3.0 on
+// macOS 13+, required for atomic<float>; macOS 12 and older unsupported;
+// zero Xcode MetalToolchain download required) + unified shared memory
+// (MTLResourceStorageModeShared). Neural activations and
+// weights are folded to FP16 between kernels with FP32 accumulators, so this
+// path is a bounded-tolerance approximation to the FP32 CPU reference rather
+// than a bit-exact FP32 path.
 // =============================================================================
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -16,6 +21,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -152,6 +159,7 @@ struct MctsCtrl {
     int32_t      pv_len;
     int32_t      pv_moves[8];
     MctsRootSnap snap;
+    int32_t      ce_n;
 };
 
 struct MctsSelectParams {
@@ -536,6 +544,7 @@ public:
     id<MTLComputePipelineState> pso_prep   = nil;
     id<MTLComputePipelineState> pso_select = nil;
     id<MTLComputePipelineState> pso_expand = nil;
+    id<MTLComputePipelineState> pso_cache_expand = nil;
     id<MTLComputePipelineState> pso_snap   = nil;
     id<MTLComputePipelineState> pso_pick   = nil;
 
@@ -559,6 +568,8 @@ public:
     id<MTLBuffer> b_t_node_n = nil, b_t_node_done = nil, b_t_node_w = nil, b_t_node_v = nil, b_t_term_val = nil;
     id<MTLBuffer> b_leaf_node = nil, b_path_len = nil, b_path_node = nil, b_path_edge = nil;
     id<MTLBuffer> b_batch_my = nil, b_batch_opp = nil;
+    id<MTLBuffer> b_ce_node = nil, b_ce_h = nil, b_ce_path_len = nil;
+    id<MTLBuffer> b_ce_path_node = nil, b_ce_path_edge = nil;
     id<MTLBuffer> b_cache = nil, b_cache_lock = nil;
 
     int   max_B        = 256;
@@ -570,11 +581,39 @@ public:
     float mar_blend    = 0.0f;
     float mar_scale    = 8.5f;
     bool  cache_inited = false;
+    bool  mcts_allocated = false;
+    size_t allocated_bytes = 0;
 
     id<MTLBuffer> AllocBuf(size_t bytes) {
-        id<MTLBuffer> buf = [device newBufferWithLength:std::max<size_t>(16, bytes) options:MTLResourceStorageModeShared];
+        const size_t len = std::max<size_t>(16, bytes);
+        id<MTLBuffer> buf = [device newBufferWithLength:len options:MTLResourceStorageModeShared];
         if (!buf) throw std::runtime_error("Metal buffer allocation failed (" + std::to_string(bytes) + " bytes)");
+        allocated_bytes += len;
         return buf;
+    }
+
+    size_t AllocatedBytes() const { return allocated_bytes; }
+    double AllocatedGiB() const { return double(allocated_bytes) / (1024.0 * 1024.0 * 1024.0); }
+
+    // Fail-closed command-buffer completion check: a Metal fault must surface as
+    // an exception instead of returning stale shared-memory contents.
+    void WaitChecked(id<MTLCommandBuffer> cb, const char* what) const {
+        if (!cb) throw std::runtime_error(std::string("Metal command buffer unavailable (") + what + ")");
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
+            NSError* e = cb.error;
+            std::string msg = std::string("Metal command buffer failed (") + what + ")";
+            if (e) msg += ": " + std::string(e.localizedDescription.UTF8String);
+            else msg += ": status=" + std::to_string(int(cb.status));
+            throw std::runtime_error(msg);
+        }
+    }
+
+    id<MTLComputeCommandEncoder> MakeEncoder(id<MTLCommandBuffer> cb, const char* what) const {
+        if (!cb) throw std::runtime_error(std::string("Metal command buffer unavailable (") + what + ")");
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) throw std::runtime_error(std::string("Metal compute command encoder unavailable (") + what + ")");
+        return enc;
     }
 
     id<MTLComputePipelineState> MakePSO(NSString* name, MTLFunctionConstantValues* fcv = nil) {
@@ -598,7 +637,7 @@ public:
                         float m_blend = 0.0f, float m_scale = 8.5f)
         : max_B(std::clamp(batch_size, 1, kMaxBatch)), graph_steps(std::max(1, g_steps)),
           c_puct(cpuct), vl_weight(vlw), fpu_red(fpu_r), inv_pol_temp(1.0f / std::max(0.1f, pol_t)),
-          mar_blend(m_blend), mar_scale(m_scale)
+          mar_blend(m_blend), mar_scale(std::max(1e-6f, std::isfinite(m_scale) ? m_scale : 1e-6f))
     {
         @autoreleasepool {
             device = MTLCreateSystemDefaultDevice();
@@ -606,12 +645,20 @@ public:
             queue = [device newCommandQueue];
             if (!queue) throw std::runtime_error("Failed to create Metal command queue");
 
-            // Compile embedded Metal 3.1 shader source via system MTLCompilerService
+            // Compile embedded shader source via system MTLCompilerService.
+            // MSL 3.1 is available on macOS 14+; MSL 3.0 (macOS 13+) is the
+            // minimum because the shaders use atomic<float>.
             NSString* src = [[NSString alloc] initWithBytes:marsv4_metal_metal
                                                      length:marsv4_metal_metal_len
                                                    encoding:NSUTF8StringEncoding];
             MTLCompileOptions* opts = [MTLCompileOptions new];
-            opts.languageVersion = MTLLanguageVersion3_1;
+            if (@available(macOS 14.0, *)) {
+                opts.languageVersion = MTLLanguageVersion3_1;
+            } else if (@available(macOS 13.0, *)) {
+                opts.languageVersion = MTLLanguageVersion3_0;
+            } else {
+                throw std::runtime_error("Metal backend requires macOS 13 or newer (MSL 3.0 for atomic<float>)");
+            }
 #if defined(__MAC_15_0)
             if (@available(macOS 15.0, *)) {
                 opts.mathMode = MTLMathModeFast;
@@ -658,57 +705,80 @@ public:
             pso_prep   = MakePSO(@"k_mcts_prep_batch_mtl");
             pso_select = MakePSO(@"k_mcts_select_mtl");
             pso_expand = MakePSO(@"k_mcts_expand_backprop_mtl");
+            pso_cache_expand = MakePSO(@"k_mcts_cache_expand_mtl");
             pso_snap   = MakePSO(@"k_mcts_root_snap_mtl");
             pso_pick   = MakePSO(@"k_mcts_pick_best_mtl");
 
-            // Allocate forward scratch buffers
-            const size_t M  = size_t(max_B) * 64;
-            const size_t HM = size_t(max_B) * kH * 64;
+            // Forward scratch buffers are always sized for the full kMaxBatch
+            // capacity (not the MCTS batch target max_B), so host-fed batches
+            // (e.g. GTP solver seeding up to 1+36 child boards) can neither
+            // overflow an allocation nor read stale values when --batch is small.
+            const size_t capB = size_t(kMaxBatch);
+            const size_t M  = capB * 64;
+            const size_t HM = capB * kH * 64;
             b_ded_feat = AllocBuf(M * kHopfFeats * sizeof(float));
-            b_phi      = AllocBuf(size_t(max_B) * kPhaseDim * sizeof(float));
+            b_phi      = AllocBuf(capB * kPhaseDim * sizeof(float));
             b_gcode    = AllocBuf(M * 4 * sizeof(uint32_t));
-            b_leg_my   = AllocBuf(size_t(max_B) * sizeof(uint64_t));
-            b_leg_opp  = AllocBuf(size_t(max_B) * sizeof(uint64_t));
+            b_leg_my   = AllocBuf(capB * sizeof(uint64_t));
+            b_leg_opp  = AllocBuf(capB * sizeof(uint64_t));
             b_S0       = AllocBuf(HM * 4 * sizeof(_Float16));
             b_Scur     = AllocBuf(HM * 4 * sizeof(_Float16));
             b_Smid     = AllocBuf(HM * 4 * sizeof(_Float16));
             b_Sout     = AllocBuf(HM * 4 * sizeof(_Float16));
             for (int st = 0; st < kStages; ++st) b_ax_s0[st] = AllocBuf(M * kRax * sizeof(float));
-            b_logits   = AllocBuf(size_t(max_B) * 65 * sizeof(float));
-            b_val      = AllocBuf(size_t(max_B) * sizeof(float));
+            b_logits   = AllocBuf(capB * 65 * sizeof(float));
+            b_val      = AllocBuf(capB * sizeof(float));
+            b_batch_my = AllocBuf(capB * sizeof(uint64_t));
+            b_batch_opp = AllocBuf(capB * sizeof(uint64_t));
 
-            // Allocate MCTS shared unified-memory buffers (demand-paged by macOS VM)
             b_ctrl         = AllocBuf(sizeof(MctsCtrl));
             std::memset(b_ctrl.contents, 0, sizeof(MctsCtrl));
-            b_t_my         = AllocBuf(size_t(kMaxNodes) * sizeof(uint64_t));
-            b_t_opp        = AllocBuf(size_t(kMaxNodes) * sizeof(uint64_t));
-            b_t_num_moves  = AllocBuf(size_t(kMaxNodes) * sizeof(uint8_t));
-            b_t_is_term    = AllocBuf(size_t(kMaxNodes) * sizeof(uint8_t));
-            b_t_node_state = AllocBuf(size_t(kMaxNodes) * sizeof(int32_t));
-            b_t_moves      = AllocBuf(size_t(kMaxNodes) * kMaxMoves * sizeof(uint8_t));
-            b_t_child      = AllocBuf(size_t(kMaxNodes) * kMaxMoves * sizeof(int32_t));
-            b_t_edges      = AllocBuf(size_t(kMaxNodes) * kMaxMoves * sizeof(MctsEdge));
-            b_t_node_n     = AllocBuf(size_t(kMaxNodes) * sizeof(int32_t));
-            b_t_node_done  = AllocBuf(size_t(kMaxNodes) * sizeof(int32_t));
-            b_t_node_w     = AllocBuf(size_t(kMaxNodes) * sizeof(float));
-            b_t_node_v     = AllocBuf(size_t(kMaxNodes) * sizeof(float));
-            b_t_term_val   = AllocBuf(size_t(kMaxNodes) * sizeof(float));
-            b_leaf_node    = AllocBuf(size_t(kMaxBatch) * sizeof(int32_t));
-            b_path_len     = AllocBuf(size_t(kMaxBatch) * sizeof(int32_t));
-            b_path_node    = AllocBuf(size_t(kMaxBatch) * kMaxDepth * sizeof(int32_t));
-            b_path_edge    = AllocBuf(size_t(kMaxBatch) * kMaxDepth * sizeof(uint8_t));
-            b_batch_my     = AllocBuf(size_t(kMaxBatch) * sizeof(uint64_t));
-            b_batch_opp    = AllocBuf(size_t(kMaxBatch) * sizeof(uint64_t));
-            b_cache        = AllocBuf(size_t(kCacheSize) * sizeof(MctsEvalCacheEntry));
-            b_cache_lock   = AllocBuf(size_t(kCacheSize) * sizeof(uint32_t));
         }
     }
 
+    // MCTS tree/cache arena (~3.67 GiB of unified buffers) is allocated lazily on
+    // the first Search() so test/forward-only modes do not pay the footprint.
+    void EnsureMctsAllocated() {
+        if (mcts_allocated) return;
+        if (!device || !b_ctrl) throw std::runtime_error("Metal engine not initialized");
+        b_t_my         = AllocBuf(size_t(kMaxNodes) * sizeof(uint64_t));
+        b_t_opp        = AllocBuf(size_t(kMaxNodes) * sizeof(uint64_t));
+        b_t_num_moves  = AllocBuf(size_t(kMaxNodes) * sizeof(uint8_t));
+        b_t_is_term    = AllocBuf(size_t(kMaxNodes) * sizeof(uint8_t));
+        b_t_node_state = AllocBuf(size_t(kMaxNodes) * sizeof(int32_t));
+        b_t_moves      = AllocBuf(size_t(kMaxNodes) * kMaxMoves * sizeof(uint8_t));
+        b_t_child      = AllocBuf(size_t(kMaxNodes) * kMaxMoves * sizeof(int32_t));
+        b_t_edges      = AllocBuf(size_t(kMaxNodes) * kMaxMoves * sizeof(MctsEdge));
+        b_t_node_n     = AllocBuf(size_t(kMaxNodes) * sizeof(int32_t));
+        b_t_node_done  = AllocBuf(size_t(kMaxNodes) * sizeof(int32_t));
+        b_t_node_w     = AllocBuf(size_t(kMaxNodes) * sizeof(float));
+        b_t_node_v     = AllocBuf(size_t(kMaxNodes) * sizeof(float));
+        b_t_term_val   = AllocBuf(size_t(kMaxNodes) * sizeof(float));
+        b_leaf_node    = AllocBuf(size_t(kMaxBatch) * sizeof(int32_t));
+        b_path_len     = AllocBuf(size_t(kMaxBatch) * sizeof(int32_t));
+        b_path_node    = AllocBuf(size_t(kMaxBatch) * kMaxDepth * sizeof(int32_t));
+        b_path_edge    = AllocBuf(size_t(kMaxBatch) * kMaxDepth * sizeof(uint8_t));
+        b_ce_node      = AllocBuf(size_t(kMaxBatch) * sizeof(int32_t));
+        b_ce_h         = AllocBuf(size_t(kMaxBatch) * sizeof(int32_t));
+        b_ce_path_len  = AllocBuf(size_t(kMaxBatch) * sizeof(int32_t));
+        b_ce_path_node = AllocBuf(size_t(kMaxBatch) * kMaxDepth * sizeof(int32_t));
+        b_ce_path_edge = AllocBuf(size_t(kMaxBatch) * kMaxDepth * sizeof(uint8_t));
+        b_cache        = AllocBuf(size_t(kCacheSize) * sizeof(MctsEvalCacheEntry));
+        b_cache_lock   = AllocBuf(size_t(kCacheSize) * sizeof(uint32_t));
+        mcts_allocated = true;
+        cache_inited = false;
+    }
+
     void EnsureCacheCleared() {
-        if (!cache_inited) { ClearCache(); cache_inited = true; }
+        EnsureMctsAllocated();
+        if (!cache_inited) ClearCache();
     }
 
     void ClearCache() {
+        if (!b_cache || !b_cache_lock) {
+            cache_inited = false;
+            return;
+        }
         std::memset(b_cache.contents, 0, size_t(kCacheSize) * sizeof(MctsEvalCacheEntry));
         std::memset(b_cache_lock.contents, 0, size_t(kCacheSize) * sizeof(uint32_t));
         cache_inited = true;
@@ -721,10 +791,25 @@ public:
         if (!f) throw std::runtime_error("Cannot open MarsV4 checkpoint: " + path);
         uint32_t hdr[4]{};
         f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        if (!f || f.gcount() != std::streamsize(sizeof(hdr)))
+            throw std::runtime_error("Truncated MarsV4 checkpoint header: " + path);
         if (hdr[0] != 0x474D4F4Cu || (hdr[3] & 0xFFu) != 11u)
             throw std::runtime_error("Expected LOMG v11 (Mars v4) checkpoint: " + path);
+        if (hdr[2] < 4u || hdr[2] > 10000000u)
+            throw std::runtime_error("Invalid parameter count in checkpoint: " + path);
         MarsOffV4 o = MarsOffV4::Build(int(hdr[1]));
-        if (int(hdr[2]) != o.total_params) throw std::runtime_error("Param count mismatch in " + path);
+        if (uint64_t(hdr[2]) != uint64_t(o.total_params))
+            throw std::runtime_error("Param count mismatch in " + path);
+        const uint64_t expected_bytes = sizeof(hdr) + uint64_t(o.total_params) * sizeof(float);
+        f.seekg(0, std::ios::end);
+        const std::streamoff fsz = f.tellg();
+        if (fsz < 0 || uint64_t(fsz) != expected_bytes) {
+            throw std::runtime_error("Checkpoint size mismatch in " + path + ": expected " +
+                                     std::to_string(expected_bytes) + " bytes, got " +
+                                     std::to_string(fsz));
+        }
+        f.seekg(static_cast<std::streamoff>(sizeof(hdr)), std::ios::beg);
+        if (!f) throw std::runtime_error("Failed to rewind checkpoint: " + path);
         spec_name    = o.name;
         total_params = o.total_params;
 
@@ -739,14 +824,32 @@ public:
         wo.pol_hid      = o.pol_hid;
         wo.R_pb         = o.R_pb;
         wo.val_feat     = o.val_feat;
-        wo.K1           = ((hdr[3] >> 8)  & 0xFFu) ? int((hdr[3] >> 8)  & 0xFFu) : o.K1;
-        wo.K2           = ((hdr[3] >> 16) & 0xFFu) ? int((hdr[3] >> 16) & 0xFFu) : o.K2;
-        wo.Km           = ((hdr[3] >> 24) & 0xFFu) ? int((hdr[3] >> 24) & 0xFFu) : o.Km;
+        wo.K1           = int((hdr[3] >> 8)  & 0xFFu);
+        wo.K2           = int((hdr[3] >> 16) & 0xFFu);
+        wo.Km           = int((hdr[3] >> 24) & 0xFFu);
+        auto valid_k = [&](int v, int lo, int hi, const char* name) {
+            if (v < lo || v > hi) {
+                throw std::runtime_error(std::string("Invalid ") + name + " value " +
+                                         std::to_string(v) + " in checkpoint: " + path);
+            }
+        };
+        valid_k(wo.K1, 1, 16, "K1");
+        valid_k(wo.K2, 1, 16, "K2");
+        valid_k(wo.Km, 1, 8, "Km");
         wo.mar_blend    = mar_blend;
         wo.mar_scale    = mar_scale;
 
         std::vector<float> P(size_t(o.total_params));
-        f.read(reinterpret_cast<char*>(P.data()), std::streamsize(P.size() * 4));
+        const size_t payload_bytes = P.size() * sizeof(float);
+        f.read(reinterpret_cast<char*>(P.data()), std::streamsize(payload_bytes));
+        if (!f || f.gcount() != std::streamsize(payload_bytes))
+            throw std::runtime_error("Truncated checkpoint payload: " + path);
+        for (size_t pi = 0; pi < P.size(); ++pi) {
+            if (!std::isfinite(P[pi])) {
+                throw std::runtime_error("Non-finite weight at index " + std::to_string(pi) +
+                                         " in checkpoint: " + path);
+            }
+        }
 
         auto sigf = [](float x) { return 1.0f / (1.0f + std::exp(-x)); };
         auto spf  = [](float x) { return (x > 20.0f) ? x : std::log1p(std::exp(x)); };
@@ -1036,6 +1139,7 @@ public:
         [enc setBuffer:b_S0        offset:0 atIndex:11];
         [enc setBuffer:b_Scur      offset:0 atIndex:12];
         [enc dispatchThreadgroups:MTLSizeMake(B_grid, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         // 2. Dual-Stage AxS0
         [enc setComputePipelineState:pso_axs0];
@@ -1046,6 +1150,7 @@ public:
         [enc setBuffer:b_ax_s0[0] offset:0 atIndex:4];
         [enc setBuffer:b_ax_s0[1] offset:0 atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(B_grid, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         // 3 & 4 & 5. Stage 0 (K1 ticks) -> V-Cycle -> Stage 1 (K2 ticks)
         id<MTLBuffer> cur = b_Scur;
@@ -1065,6 +1170,7 @@ public:
             [enc setBuffer:b_gcode offset:0 atIndex:6];
             [enc setBuffer:b_Smid  offset:0 atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(B_grid * kH, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:pso_react];
             [enc setBuffer:b_Smid      offset:0 atIndex:0];
@@ -1076,6 +1182,7 @@ public:
             [enc setBuffer:b_wh        offset:0 atIndex:6];
             [enc setBuffer:nxt         offset:0 atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(B_grid, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             std::swap(cur, nxt);
             if (k == wo.K1 - 1 && wo.K1 > 0 && wo.K2 > 0) {
@@ -1088,6 +1195,7 @@ public:
                 [enc setBuffer:b_wf     offset:0 atIndex:5];
                 [enc setBuffer:nxt      offset:0 atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(((B_grid + 3) / 4) * kH, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 std::swap(cur, nxt);
             }
         }
@@ -1105,6 +1213,7 @@ public:
         [enc setBuffer:b_logits   offset:0 atIndex:8];
         [enc setBuffer:b_val      offset:0 atIndex:9];
         [enc dispatchThreadgroups:MTLSizeMake(B_grid, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 
     uint64_t* BatchMyPtr()  const { return static_cast<uint64_t*>(b_batch_my.contents); }
@@ -1112,36 +1221,45 @@ public:
     float*    LogitsPtr()   const { return static_cast<float*>(b_logits.contents); }
     float*    ValPtr()      const { return static_cast<float*>(b_val.contents); }
 
-    // Zero-copy unified-memory fast forward (caller writes BatchMyPtr/BatchOppPtr, reads LogitsPtr/ValPtr)
+    // Zero-copy unified-memory fast forward (caller writes BatchMyPtr/BatchOppPtr, reads LogitsPtr/ValPtr).
+    // B is validated against the full kMaxBatch forward capacity (independent of MCTS max_B).
     void EvalBatchFast(int B) {
         if (B <= 0) return;
-        const int ch = std::min(B, max_B);
+        if (B > kMaxBatch) {
+            throw std::runtime_error("EvalBatchFast batch " + std::to_string(B) +
+                                     " exceeds capacity " + std::to_string(kMaxBatch));
+        }
+        if (!b_ctrl) throw std::runtime_error("Metal engine not initialized");
         @autoreleasepool {
             MctsCtrl* ctrl = static_cast<MctsCtrl*>(b_ctrl.contents);
-            ctrl->batch_n = ch;
+            ctrl->batch_n = B;
             id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            EncodeForward(enc, ch);
+            id<MTLComputeCommandEncoder> enc = MakeEncoder(cb, "EvalBatchFast");
+            EncodeForward(enc, B);
             [enc endEncoding];
             [cb commit];
-            [cb waitUntilCompleted];
+            WaitChecked(cb, "EvalBatchFast");
         }
     }
 
     void EvalBatchRaw(const uint64_t* h_my, const uint64_t* h_opp, int B, float* h_logits, float* h_val) {
+        if (B <= 0) return;
+        if (!h_my || !h_opp || !h_logits || !h_val)
+            throw std::runtime_error("EvalBatchRaw called with null buffer");
+        if (!b_ctrl) throw std::runtime_error("Metal engine not initialized");
         @autoreleasepool {
             MctsCtrl* ctrl = static_cast<MctsCtrl*>(b_ctrl.contents);
-            for (int off = 0; off < B; off += max_B) {
-                const int ch = std::min(max_B, B - off);
+            for (int off = 0; off < B; off += kMaxBatch) {
+                const int ch = std::min(kMaxBatch, B - off);
                 std::memcpy(b_batch_my.contents,  h_my  + off, size_t(ch) * sizeof(uint64_t));
                 std::memcpy(b_batch_opp.contents, h_opp + off, size_t(ch) * sizeof(uint64_t));
                 ctrl->batch_n = ch;
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                id<MTLComputeCommandEncoder> enc = MakeEncoder(cb, "EvalBatchRaw");
                 EncodeForward(enc, ch);
                 [enc endEncoding];
                 [cb commit];
-                [cb waitUntilCompleted];
+                WaitChecked(cb, "EvalBatchRaw");
                 std::memcpy(h_logits + size_t(off) * 65, b_logits.contents, size_t(ch) * 65 * sizeof(float));
                 std::memcpy(h_val    + off,              b_val.contents,    size_t(ch) * sizeof(float));
             }
@@ -1149,9 +1267,11 @@ public:
     }
 
     void EncodeMctsStep(id<MTLComputeCommandEncoder> enc, const MctsSelectParams& sp, int B_grid) {
+        if (!mcts_allocated) throw std::runtime_error("MCTS buffers not allocated");
         [enc setComputePipelineState:pso_prep];
         [enc setBuffer:b_ctrl offset:0 atIndex:0];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         [enc setComputePipelineState:pso_select];
         [enc setBuffer:b_ctrl         offset:0 atIndex:0];
@@ -1176,8 +1296,15 @@ public:
         [enc setBuffer:b_batch_my     offset:0 atIndex:19];
         [enc setBuffer:b_batch_opp    offset:0 atIndex:20];
         [enc setBuffer:b_cache        offset:0 atIndex:21];
+        [enc setBuffer:b_cache_lock   offset:0 atIndex:22];
+        [enc setBuffer:b_ce_node      offset:0 atIndex:23];
+        [enc setBuffer:b_ce_h         offset:0 atIndex:24];
+        [enc setBuffer:b_ce_path_len  offset:0 atIndex:25];
+        [enc setBuffer:b_ce_path_node offset:0 atIndex:26];
+        [enc setBuffer:b_ce_path_edge offset:0 atIndex:27];
         const int sel_threads = (B_grid <= 1) ? 32 : 512;
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(sel_threads, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         EncodeForward(enc, B_grid);
 
@@ -1203,6 +1330,28 @@ public:
         [enc setBuffer:b_cache        offset:0 atIndex:18];
         [enc setBuffer:b_cache_lock   offset:0 atIndex:19];
         [enc dispatchThreadgroups:MTLSizeMake(B_grid, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        // Deferred cache-hit expansion/backprop (never mutates payloads in select).
+        [enc setComputePipelineState:pso_cache_expand];
+        [enc setBuffer:b_ctrl          offset:0 atIndex:0];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:1];
+        [enc setBuffer:b_t_num_moves   offset:0 atIndex:2];
+        [enc setBuffer:b_t_moves       offset:0 atIndex:3];
+        [enc setBuffer:b_t_edges       offset:0 atIndex:4];
+        [enc setBuffer:b_t_node_state  offset:0 atIndex:5];
+        [enc setBuffer:b_t_node_done   offset:0 atIndex:6];
+        [enc setBuffer:b_t_node_w      offset:0 atIndex:7];
+        [enc setBuffer:b_t_node_v      offset:0 atIndex:8];
+        [enc setBuffer:b_ce_node       offset:0 atIndex:9];
+        [enc setBuffer:b_ce_h          offset:0 atIndex:10];
+        [enc setBuffer:b_ce_path_len   offset:0 atIndex:11];
+        [enc setBuffer:b_ce_path_node  offset:0 atIndex:12];
+        [enc setBuffer:b_ce_path_edge  offset:0 atIndex:13];
+        [enc setBuffer:b_cache         offset:0 atIndex:14];
+        [enc setBuffer:b_cache_lock    offset:0 atIndex:15];
+        [enc dispatchThreadgroups:MTLSizeMake(B_grid, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 
     struct SearchStats {
@@ -1306,6 +1455,12 @@ public:
                        bool smart_time = false, double min_ms = 0.0, double max_ms = 0.0,
                        double* time_bank_ms = nullptr) {
         @autoreleasepool {
+            if (!b_ctrl) throw std::runtime_error("Metal engine not initialized");
+            // Never allow a non-finite/non-positive clock to create an unbounded loop.
+            if (!std::isfinite(time_budget_ms) || time_budget_ms < 0.0) time_budget_ms = 0.0;
+            if (!std::isfinite(min_ms) || min_ms < 0.0) min_ms = 0.0;
+            if (!std::isfinite(max_ms) || max_ms < 0.0) max_ms = 0.0;
+            if (max_sims < 0) max_sims = 0;
             EnsureCacheCleared();
             const auto t0 = std::chrono::steady_clock::now();
             const double base_ms = time_budget_ms;
@@ -1320,7 +1475,7 @@ public:
             // Reset root + expand root in 1 command buffer
             {
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                id<MTLComputeCommandEncoder> enc = MakeEncoder(cb, "MCTS reset/root");
                 [enc setComputePipelineState:pso_reset];
                 [enc setBuffer:b_ctrl         offset:0 atIndex:0];
                 [enc setBytes:&rp length:sizeof(rp)    atIndex:1];
@@ -1338,14 +1493,16 @@ public:
                 [enc setBuffer:b_t_node_v     offset:0 atIndex:13];
                 [enc setBuffer:b_t_term_val   offset:0 atIndex:14];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 EncodeMctsStep(enc, sp1, 1);
                 [enc endEncoding];
                 [cb commit];
-                [cb waitUntilCompleted];
+                WaitChecked(cb, "MCTS reset/root");
             }
 
             // Main GPU-MCTS batched command-buffer loop with adaptive step sizing & unified-memory smart-time!
-            const bool skip_loop = (max_sims <= 0 && hard_cap_ms > 0.0 && hard_cap_ms <= 0.35);
+            // A zero/non-positive clock with max_sims<=0 returns after root expansion only.
+            const bool skip_loop = (max_sims <= 0) && (hard_cap_ms <= 0.35);
             double est_step_ms = 1.45;
             for (; !skip_loop;) {
                 if (ctrl->done_flag) break;
@@ -1369,11 +1526,11 @@ public:
 
                 const auto ts0 = std::chrono::steady_clock::now();
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                id<MTLComputeCommandEncoder> enc = MakeEncoder(cb, "MCTS step");
                 for (int s = 0; s < steps; ++s) EncodeMctsStep(enc, spB, max_B);
                 [enc endEncoding];
                 [cb commit];
-                [cb waitUntilCompleted];
+                WaitChecked(cb, "MCTS step");
                 const double cb_ms = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
                 if (steps > 0) est_step_ms = 0.6 * est_step_ms + 0.4 * (cb_ms / double(steps));
 
@@ -1431,12 +1588,237 @@ public:
 }  // namespace marsv4_mac
 
 // =============================================================================
-// CLI Entrypoint (Exact Parity with ./marsv4: test, bench, eval, play, selfplay, gtp)
+// CLI Entrypoint (mode-compatible with ./marsv4: test, bench, eval, play, selfplay, gtp)
 // =============================================================================
 namespace {
 
 using namespace marsv4::othello8;
 using namespace marsv4_mac;
+
+static bool ParseStrictLong(const char* s, long long& out) {
+    if (!s || !*s) return false;
+    errno = 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return false;
+    out = v;
+    return true;
+}
+
+static bool ParseStrictDouble(const char* s, double& out) {
+    if (!s || !*s) return false;
+    errno = 0;
+    char* end = nullptr;
+    const double v = std::strtod(s, &end);
+    if (errno == ERANGE || end == s || *end != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+static bool NextArgInt(int& i, int argc, char** argv, const char* opt,
+                       long long lo, long long hi, long long& out) {
+    if (i + 1 >= argc) {
+        std::fprintf(stderr, "Error: %s requires a value\n", opt);
+        return false;
+    }
+    long long v = 0;
+    if (!ParseStrictLong(argv[++i], v) || v < lo || v > hi) {
+        std::fprintf(stderr, "Error: %s must be an integer in [%lld, %lld]\n", opt, lo, hi);
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+static bool NextArgDouble(int& i, int argc, char** argv, const char* opt,
+                          double lo, bool lo_exclusive, double hi, double& out) {
+    if (i + 1 >= argc) {
+        std::fprintf(stderr, "Error: %s requires a value\n", opt);
+        return false;
+    }
+    double v = 0.0;
+    if (!ParseStrictDouble(argv[++i], v) || (lo_exclusive ? !(v > lo) : !(v >= lo)) || !(v <= hi)) {
+        std::fprintf(stderr, "Error: %s must be a finite number %s %g and <= %g\n",
+                     opt, lo_exclusive ? ">" : ">=", lo, hi);
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+static bool ParseColorToken(const std::string& tok, bool& black) {
+    if (tok.empty()) return false;
+    std::string l;
+    l.reserve(tok.size());
+    for (char c : tok) l.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if (l == "b" || l == "black" || l == "x") { black = true;  return true; }
+    if (l == "w" || l == "white" || l == "o") { black = false; return true; }
+    return false;
+}
+
+static bool ParseHexU64Strict(const std::string& tok, uint64_t& out) {
+    const size_t start = (tok.size() >= 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) ? 2 : 0;
+    const size_t digits = tok.size() - start;
+    if (digits == 0 || digits > 16) return false;
+    for (size_t k = start; k < tok.size(); ++k) {
+        if (!std::isxdigit(static_cast<unsigned char>(tok[k]))) return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(tok.c_str() + start, &end, 16);
+    if (errno != 0 || end != tok.c_str() + tok.size()) return false;
+    out = static_cast<uint64_t>(v);
+    return true;
+}
+
+static Othello8State BuildBoardForEval(bool board_given, const std::string& board_str, bool black_to_move) {
+    Othello8State s;
+    if (board_given) {
+        if (board_str.empty()) throw std::runtime_error("--board requires a 64-square X/O/. board string");
+        s = ParseBoard64(board_str, black_to_move);
+    } else {
+        s = Othello8State::Initial();
+        if (!black_to_move) {
+            s.black_to_move = false;
+            std::swap(s.my, s.opp);
+        }
+    }
+    if ((s.my | s.opp) == 0ULL) throw std::runtime_error("Board has no discs");
+    return s;
+}
+
+static constexpr uint32_t kProbeMagic = 0x38544F53u; // "SOT8" little-endian probe tag
+static constexpr uint32_t kProbeVersion = 1u;
+static constexpr uint32_t kMaxProbeRecords = 1000000u;
+
+static std::vector<marsv4::cpu::Tier1Sample> LoadProbeValidated(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("Cannot open probe: " + path);
+    uint32_t hdr[4]{};
+    f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (!f || f.gcount() != std::streamsize(sizeof(hdr)))
+        throw std::runtime_error("Truncated probe header: " + path);
+    if (hdr[0] != kProbeMagic)
+        throw std::runtime_error("Bad probe magic (expected SOT8): " + path);
+    if (hdr[1] != kProbeVersion)
+        throw std::runtime_error("Unsupported probe version " + std::to_string(hdr[1]) + ": " + path);
+    if (hdr[3] != uint32_t(sizeof(marsv4::cpu::Tier1Sample)))
+        throw std::runtime_error("Probe record size mismatch in " + path);
+    if (hdr[2] == 0u)
+        throw std::runtime_error("Probe contains zero boards: " + path);
+    if (hdr[2] > kMaxProbeRecords)
+        throw std::runtime_error("Probe record count too large (" + std::to_string(hdr[2]) + "): " + path);
+    const uint64_t expected = uint64_t(sizeof(hdr)) + uint64_t(hdr[2]) * uint64_t(hdr[3]);
+    f.seekg(0, std::ios::end);
+    const std::streamoff fsz = f.tellg();
+    if (fsz < 0 || uint64_t(fsz) != expected) {
+        throw std::runtime_error("Probe size mismatch in " + path + ": expected " +
+                                 std::to_string(expected) + " bytes, got " + std::to_string(fsz));
+    }
+    f.close();
+    auto out = marsv4::cpu::LoadTier1(path);
+    if (out.size() != hdr[2]) throw std::runtime_error("Probe record count mismatch: " + path);
+    for (size_t i = 0; i < out.size(); ++i) {
+        const auto& sm = out[i];
+        if ((sm.my & sm.opp) != 0ULL)
+            throw std::runtime_error("Probe board " + std::to_string(i) + " has overlapping masks: " + path);
+        if ((sm.my | sm.opp) == 0ULL)
+            throw std::runtime_error("Probe board " + std::to_string(i) + " is empty: " + path);
+        if (int(sm.empty_cnt) > 64)
+            throw std::runtime_error("Probe board " + std::to_string(i) + " has invalid empty count: " + path);
+        if (!std::isfinite(sm.value))
+            throw std::runtime_error("Probe board " + std::to_string(i) + " has non-finite value: " + path);
+        for (int k = 0; k < 65; ++k) {
+            if (!std::isfinite(sm.policy[k]))
+                throw std::runtime_error("Probe board " + std::to_string(i) + " has non-finite policy logit: " + path);
+        }
+    }
+    return out;
+}
+
+static const char* const kGtpCommands[] = {
+    "protocol_version", "name", "version", "list_commands", "known_command",
+    "boardsize", "showboard", "clear_board", "play", "genmove", "quit",
+    "time_settings", "set_bb"
+};
+
+static bool IsKnownGtpCommand(const std::string& c) {
+    for (const char* n : kGtpCommands) if (c == n) return true;
+    return false;
+}
+
+static std::string GtpCommandListText() {
+    std::string out;
+    for (const char* n : kGtpCommands) {
+        if (!out.empty()) out += '\n';
+        out += n;
+    }
+    return out;
+}
+
+// Mirrors CPU CLI ProbeGatePasses (src/marsv4_cpu.cpp) and additionally requires
+// a full 400-board evaluation plus finite/in-range checks on every Q15ParityRes field.
+static bool MetalCpuProbeGatePasses(const marsv4::cpu::Q15ParityRes& r, int n_eval,
+                                    std::string* reason = nullptr) {
+    auto fail = [&](const std::string& msg) {
+        if (reason) *reason = msg;
+        return false;
+    };
+    if (!r.valid) return fail("qres.valid is false");
+    if (n_eval < 400) return fail("n=" + std::to_string(n_eval) + " is below required minimum 400");
+    const std::pair<const char*, double> finite_fields[] = {
+        {"leg_fp32", r.leg_fp32}, {"top1_fp32", r.top1_fp32}, {"near_fp32", r.near_fp32},
+        {"vals_fp32", r.vals_fp32}, {"mae_fp32", r.mae_fp32},
+        {"leg_q15", r.leg_q15}, {"top1_q15", r.top1_q15}, {"mae_q15", r.mae_q15},
+        {"max_norm_err", r.max_norm_err},
+        {"leg_int8", r.leg_int8}, {"top1_int8", r.top1_int8}, {"mae_int8", r.mae_int8},
+        {"near_q15", r.near_q15}, {"vals_q15", r.vals_q15},
+        {"near_int8", r.near_int8}, {"vals_int8", r.vals_int8},
+        {"leg_sim_fp32", r.leg_sim_fp32}, {"top1_sim_fp32", r.top1_sim_fp32},
+        {"near_sim_fp32", r.near_sim_fp32}, {"vals_sim_fp32", r.vals_sim_fp32},
+        {"mae_sim_fp32", r.mae_sim_fp32},
+        {"max_val_diff_fp32_runtime_vs_sim", r.max_val_diff_fp32_runtime_vs_sim},
+        {"max_logit_diff_fp32_runtime_vs_sim", r.max_logit_diff_fp32_runtime_vs_sim},
+    };
+    for (const auto& f : finite_fields) {
+        if (!std::isfinite(f.second)) return fail(std::string(f.first) + " is non-finite");
+    }
+    auto in_range = [](double v, double lo, double hi) { return v >= lo && v <= hi; };
+    const std::pair<const char*, double> pct_fields[] = {
+        {"leg_fp32", r.leg_fp32}, {"top1_fp32", r.top1_fp32}, {"near_fp32", r.near_fp32},
+        {"vals_fp32", r.vals_fp32}, {"leg_q15", r.leg_q15}, {"top1_q15", r.top1_q15},
+        {"near_q15", r.near_q15}, {"vals_q15", r.vals_q15},
+        {"leg_int8", r.leg_int8}, {"top1_int8", r.top1_int8},
+        {"near_int8", r.near_int8}, {"vals_int8", r.vals_int8},
+        {"leg_sim_fp32", r.leg_sim_fp32}, {"top1_sim_fp32", r.top1_sim_fp32},
+        {"near_sim_fp32", r.near_sim_fp32}, {"vals_sim_fp32", r.vals_sim_fp32},
+    };
+    for (const auto& f : pct_fields) {
+        if (!in_range(f.second, 0.0, 100.0))
+            return fail(std::string(f.first) + " out of range [0,100]");
+    }
+    if (!in_range(r.mae_fp32, 0.0, 2.0) || !in_range(r.mae_q15, 0.0, 2.0) ||
+        !in_range(r.mae_int8, 0.0, 2.0) || !in_range(r.mae_sim_fp32, 0.0, 2.0)) {
+        return fail("MAE out of range [0,2]");
+    }
+    if (!in_range(r.max_norm_err, 0.0, 1e-3)) return fail("max_norm_err out of range [0,1e-3]");
+    if (!in_range(r.max_val_diff_fp32_runtime_vs_sim, 0.0, 1e6) ||
+        !in_range(r.max_logit_diff_fp32_runtime_vs_sim, 0.0, 1e6)) {
+        return fail("runtime-vs-sim difference out of range");
+    }
+    if (r.leg_fp32 < 99.0 || r.leg_q15 < 99.0 || r.leg_int8 < 99.0)
+        return fail("legality below 99%");
+    if (r.top1_fp32 < 40.0 || r.top1_q15 < 40.0 || r.top1_int8 < 40.0)
+        return fail("Top1 below 40%");
+    if (r.near_fp32 < 60.0 || r.near_q15 < 60.0 || r.near_int8 < 60.0)
+        return fail("Near below 60%");
+    if (r.vals_fp32 < 90.0 || r.vals_q15 < 90.0 || r.vals_int8 < 90.0)
+        return fail("ValS below 90%");
+    if (r.mae_fp32 > 0.40 || r.mae_q15 > 0.40 || r.mae_int8 > 0.40)
+        return fail("MAE above 0.40");
+    if (reason) reason->clear();
+    return true;
+}
 
 static float EstDiscMarginFromQ(float q) {
     const float qc = std::clamp(q, -0.9995f, 0.9995f);
@@ -1454,14 +1836,21 @@ static std::string FormatPv(const int* pv, int len) {
 
 static void PrintUsage() {
     std::printf(
-        "Mars v4 (Apple Silicon Metal + NEON) — 63.80 KB Q1.15 / 31.90 KB INT8 Spinor Othello Engine\n"
+        "Mars v4 (Apple Silicon Metal + NEON) — LOMG v11 Othello Engine (champion: 32,666 params; derived 63.80 KiB Q1.15 / 31.90 KiB INT8)\n"
         "Usage:\n"
-        "  ./marsv4_metal play     [--movetime 50] [--human black|white] [--ckpt weights/marsv4_champion.mars] [--cpu] [--no-solver]\n"
-        "  ./marsv4_metal bench    [--movetime 50] [--batch 256] [--ckpt weights/marsv4_champion.mars] [--probe data/othello8_val_probe_400.bin]\n"
+        "  ./marsv4_metal play     [--movetime 50] [--human black|white] [--ckpt weights/marsv4_champion.mars] [--no-solver] [--solver-empties 16] [--wdl-empties 23]\n"
+        "  ./marsv4_metal bench    [--movetime 50] [--batch 1..256 (default 256)] [--ckpt weights/marsv4_champion.mars] [--probe data/othello8_val_probe_400.bin]\n"
         "  ./marsv4_metal eval     [--board <64-char X/O/.>] [--turn B|W] [--movetime 50] [--ckpt weights/marsv4_champion.mars] [--cpu]\n"
-        "  ./marsv4_metal selfplay [--games 2] [--movetime 50] [--ckpt weights/marsv4_champion.mars] [--cpu]\n"
+        "  ./marsv4_metal selfplay [--games 2] [--movetime 50] [--ckpt weights/marsv4_champion.mars]\n"
         "  ./marsv4_metal test     [--cpu] [--full] [--ckpt weights/marsv4_champion.mars] [--probe data/othello8_val_probe_400.bin]\n"
-        "  ./marsv4_metal gtp      [--ckpt weights/marsv4_champion.mars] [--movetime 50] [--solver-empties 16] [--wdl-empties 23]\n");
+        "  ./marsv4_metal gtp      [--ckpt weights/marsv4_champion.mars] [--movetime 50] [--solver-empties 0] [--wdl-empties 0]\n"
+        "Notes:\n"
+        "  --cpu is supported only for test and eval; play/bench/selfplay/gtp require Metal.\n"
+        "  --movetime and --*-ms values must be positive finite milliseconds; --sims N runs N simulations instead of a clock.\n"
+        "  --batch is the MCTS batch target (1..256); forward buffers always hold kMaxBatch=256.\n"
+        "  --board requires exactly 64 squares and at least one disc; --turn selects the side to move (default B, including on the initial board).\n"
+        "  GTP solver thresholds default to 0 (disabled) unless the corresponding flag is given; play defaults to --solver-empties 16 --wdl-empties 23.\n"
+        "  Metal requires macOS 13 or newer (MSL 3.0; MSL 3.1 on macOS 14+); MCTS arena (~3.67 GiB) allocates lazily on first Search.\n");
 }
 
 static bool RunDeterministicCpuTests(const std::string& ckpt_path, const std::string& probe_path,
@@ -1516,6 +1905,8 @@ static bool RunDeterministicCpuTests(const std::string& ckpt_path, const std::st
                 if (!s.LegalMask()) continue;
                 int sc_p = 0, wdl_p = 0;
                 sol.ClearTT();
+                // Deterministic verification intentionally uses unbounded exact solves
+                // (fixed small empties 8-12); interactive/GTP paths pass deadlines.
                 const int mv_p = sol.SolveBestMove(s, sc_p);
                 const int sc_ref = ExactEndgameSolver::RefMinimax(s.my, s.opp, -65, 65, false);
                 sol.ClearTT();
@@ -1537,7 +1928,8 @@ static bool RunDeterministicCpuTests(const std::string& ckpt_path, const std::st
         ok = ok && pass;
     }
 
-    // 3. Exact 12-FLOP Dyadic Halving + 128-Loop S^2 Unitarity
+    // 3. FP64 CPU-reference 12-FLOP Dyadic Halving + 128-Loop S^2 Unitarity
+    //    (the Metal path stores FP16 states with FP32 accumulation and is not bit-exact)
     {
         const double s0[3] = {0.2672612419124244, -0.5345224838248488, 0.8017837257372732};
         const double B[3]  = {0.75, -1.10, 0.42};
@@ -1554,7 +1946,7 @@ static bool RunDeterministicCpuTests(const std::string& ckpt_path, const std::st
             sc[0] = sn[0]; sc[1] = sn[1]; sc[2] = sn[2];
         }
         const bool pass = (err < 1e-14 && max_nerr < 1e-12);
-        std::printf("  [3/6 S^2 Dyadic + Unitarity ] halving_err=%.2e | 128-loop |norm-1|=%.2e -> [%s]\n",
+        std::printf("  [3/6 S^2 FP64 Dyadic+Unit.  ] halving_err=%.2e | 128-loop |norm-1|=%.2e (CPU FP64 helper only) -> [%s]\n",
                     err, max_nerr, pass ? "PASS" : "FAIL");
         ok = ok && pass;
     }
@@ -1572,7 +1964,7 @@ static bool RunDeterministicCpuTests(const std::string& ckpt_path, const std::st
         ok = ok && pass;
     }
 
-    // 5. Exact D4 Equivariance on CpuV4Model
+    // 5. D4 Equivariance on CpuV4Model (CPU FP32 reference)
     {
         std::mt19937 rng(20261225u);
         Othello8State s = Othello8State::Initial();
@@ -1594,93 +1986,258 @@ static bool RunDeterministicCpuTests(const std::string& ckpt_path, const std::st
             }
         }
         const bool pass = (max_dv < 1e-4 && max_dm < 1e-4 && max_dl < 1e-3);
-        std::printf("  [5/6 Exact D4 Equivariance  ] max|dV|=%.2e max|dM|=%.2e max|dLogit|=%.2e -> [%s]\n",
+        std::printf("  [5/6 CPU D4 Equivariance    ] max|dV|=%.2e max|dM|=%.2e max|dLogit|=%.2e -> [%s]\n",
                     max_dv, max_dm, max_dl, pass ? "PASS" : "FAIL");
         ok = ok && pass;
     }
 
-    // 6. Probe-400 CPU FP32 / Q1.15 / INT8 Parity
+    // 6. Probe CPU FP32 / Q1.15 / INT8 Parity (fail-closed on missing/malformed/empty probe)
     {
-        std::ifstream f(probe_path);
-        if (f.good()) {
-            auto probe = marsv4::cpu::LoadTier1(probe_path);
-            const int n_eval = full_probe ? int(probe.size()) : std::min<int>(32, int(probe.size()));
+        bool pass = false;
+        try {
+            auto probe = LoadProbeValidated(probe_path);
+            const int n_total = int(probe.size());
+            const int n_eval = full_probe ? n_total : std::min<int>(400, n_total);
+            if (n_eval <= 0) throw std::runtime_error("Probe yielded zero evaluation boards");
             std::vector<marsv4::cpu::Tier1Sample> sub(probe.begin(), probe.begin() + n_eval);
             auto qres = marsv4::cpu::RunQ15ParityV4(cm.sp, cm.P, sub);
-            const bool pass = (qres.valid && qres.leg_fp32 >= 99.0 && qres.leg_int8 >= 99.0 && qres.max_norm_err < 1e-3);
-            std::printf("  [6/6 CPU FP32/Q1.15/INT8    ] n=%d Leg=%.1f%% MAE=%.3f/%.3f/%.3f -> [%s]\n",
-                        n_eval, qres.leg_fp32, qres.mae_fp32, qres.mae_q15, qres.mae_int8, pass ? "PASS" : "FAIL");
-            ok = ok && pass;
-        } else {
-            std::printf("  [6/6 CPU FP32/Q1.15/INT8    ] skipped (probe not found: %s)\n", probe_path.c_str());
+            std::string gate_why;
+            pass = MetalCpuProbeGatePasses(qres, n_eval, &gate_why);
+            std::printf("  [6/6 CPU FP32/Q1.15/INT8    ] n=%d/%d Leg=%.1f/%.1f/%.1f%% Top1=%.1f/%.1f/%.1f%% Near=%.1f/%.1f/%.1f%% ValS=%.1f/%.1f/%.1f%% MAE=%.3f/%.3f/%.3f norm_err=%.2e -> [%s]\n",
+                        n_eval, n_total, qres.leg_fp32, qres.leg_q15, qres.leg_int8,
+                        qres.top1_fp32, qres.top1_q15, qres.top1_int8,
+                        qres.near_fp32, qres.near_q15, qres.near_int8,
+                        qres.vals_fp32, qres.vals_q15, qres.vals_int8,
+                        qres.mae_fp32, qres.mae_q15, qres.mae_int8,
+                        qres.max_norm_err, pass ? "PASS" : "FAIL");
+            if (!pass) std::printf("       probe gate failure: %s\n", gate_why.c_str());
+        } catch (const std::exception& e) {
+            std::printf("  [6/6 CPU FP32/Q1.15/INT8    ] FAILED (%s) -> [FAIL]\n", e.what());
+            pass = false;
         }
+        ok = ok && pass;
     }
     return ok;
 }
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    std::string mode = "";
+int RunCli(int argc, char** argv) {
+    if (argc < 2) { PrintUsage(); return 0; }
+    std::string mode;
     int arg_start = 1;
-    if (argc >= 2 && argv[1][0] != '-') { mode = argv[1]; arg_start = 2; }
-    if (mode == "help" || mode == "-h" || mode == "--help" || argc < 2) { PrintUsage(); return 0; }
+    if (argv[1][0] != '-') { mode = argv[1]; arg_start = 2; }
+    if (mode == "help" || mode == "-h" || mode == "--help") { PrintUsage(); return 0; }
 
     std::string ckpt       = "weights/marsv4_champion.mars";
     std::string val_path   = "data/othello8_val_probe_400.bin";
-    std::string board_str  = "";
-    std::string turn_str   = "B";
-    std::string human_str  = "black";
+    std::string board_str;
+    bool board_given = false, turn_black = true, human_black = true;
     int batch_size = 256, graph_steps = 8, max_sims = 0;
     int solver_empties = 16, wdl_empties = 23, mpc_empties = 0, solver_threads = 10;
+    bool solver_empties_set = false, wdl_empties_set = false, mpc_empties_set = false;
     int sp_games = 2;
     uint32_t sp_seed = 20261221u;
     double time_ms = 50.0, open_ms = -1.0, mid_ms = -1.0, late_mid_ms = -1.0, precliff_ms = -1.0, end_ms = -1.0, wdl_cap_frac = -1.0;
     float c_puct = 1.25f, vl_weight = 1.0f, fpu_red = 0.15f, pol_temp = 1.0f, mpc_z = 1.9f, mar_blend = 0.0f, mar_scale = 8.5f;
-    bool reuse_tree = false, use_lcb = false, smart_time = false, cpu_only = false, full_probe = false, solver_overridden = false;
+    bool reuse_tree = false, use_lcb = false, smart_time = false, cpu_only = false, full_probe = false;
 
     for (int i = arg_start; i < argc; ++i) {
-        std::string a = argv[i];
+        const std::string a = argv[i];
+        auto need = [&](const char* opt) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Error: %s requires a value\n", opt);
+                return nullptr;
+            }
+            return argv[++i];
+        };
         if (a == "--help" || a == "-h") { PrintUsage(); return 0; }
         else if (a == "--cpu") cpu_only = true;
         else if (a == "--full") full_probe = true;
-        else if (a == "--no-solver") { solver_empties = 0; wdl_empties = 0; mpc_empties = 0; solver_overridden = true; }
+        else if (a == "--no-solver") {
+            solver_empties = 0; wdl_empties = 0; mpc_empties = 0;
+            solver_empties_set = wdl_empties_set = mpc_empties_set = true;
+        }
         else if (a == "--reuse-tree") reuse_tree = true;
         else if (a == "--smart-time") smart_time = true;
         else if (a == "--lcb") use_lcb = true;
         else if (a == "--equal-eg20") { open_ms = 12.0; mid_ms = 55.0; end_ms = 12.0; }
-        else if ((a == "--ckpt" || a == "-c") && i + 1 < argc) ckpt = argv[++i];
-        else if ((a == "--probe" || a == "--val") && i + 1 < argc) val_path = argv[++i];
-        else if (a == "--board" && i + 1 < argc) board_str = argv[++i];
-        else if (a == "--turn" && i + 1 < argc) turn_str = argv[++i];
-        else if (a == "--human" && i + 1 < argc) human_str = argv[++i];
-        else if (a == "--games" && i + 1 < argc) sp_games = std::max(1, std::atoi(argv[++i]));
-        else if (a == "--seed" && i + 1 < argc) sp_seed = uint32_t(std::atoi(argv[++i]));
-        else if (a == "--batch" && i + 1 < argc) batch_size = std::atoi(argv[++i]);
-        else if (a == "--gsteps" && i + 1 < argc) graph_steps = std::atoi(argv[++i]);
-        else if (a == "--sims" && i + 1 < argc) max_sims = std::atoi(argv[++i]);
-        else if ((a == "--movetime" || a == "--time-ms") && i + 1 < argc) time_ms = std::atof(argv[++i]);
-        else if (a == "--open-ms" && i + 1 < argc) open_ms = std::atof(argv[++i]);
-        else if (a == "--mid-ms" && i + 1 < argc) mid_ms = std::atof(argv[++i]);
-        else if (a == "--late-mid-ms" && i + 1 < argc) late_mid_ms = std::atof(argv[++i]);
-        else if (a == "--precliff-ms" && i + 1 < argc) precliff_ms = std::atof(argv[++i]);
-        else if (a == "--end-ms" && i + 1 < argc) end_ms = std::atof(argv[++i]);
-        else if (a == "--wdl-cap-frac" && i + 1 < argc) wdl_cap_frac = std::atof(argv[++i]);
-        else if (a == "--cpuct" && i + 1 < argc) c_puct = std::atof(argv[++i]);
-        else if (a == "--vl-weight" && i + 1 < argc) vl_weight = std::atof(argv[++i]);
-        else if (a == "--fpu-red" && i + 1 < argc) fpu_red = std::atof(argv[++i]);
-        else if (a == "--pol-temp" && i + 1 < argc) pol_temp = std::atof(argv[++i]);
-        else if (a == "--mpc-z" && i + 1 < argc) mpc_z = std::atof(argv[++i]);
-        else if (a == "--mar-blend" && i + 1 < argc) mar_blend = std::atof(argv[++i]);
-        else if (a == "--mar-scale" && i + 1 < argc) mar_scale = std::atof(argv[++i]);
-        else if (a == "--solver-empties" && i + 1 < argc) { solver_empties = std::atoi(argv[++i]); solver_overridden = true; }
-        else if (a == "--wdl-empties" && i + 1 < argc) { wdl_empties = std::atoi(argv[++i]); solver_overridden = true; }
-        else if (a == "--mpc-empties" && i + 1 < argc) { mpc_empties = std::atoi(argv[++i]); solver_overridden = true; }
-        else if (a == "--solver-threads" && i + 1 < argc) solver_threads = std::atoi(argv[++i]);
+        else if (a == "--ckpt" || a == "-c") {
+            const char* v = need(a.c_str()); if (!v) return 2;
+            if (!*v) { std::fprintf(stderr, "Error: %s requires a non-empty path\n", a.c_str()); return 2; }
+            ckpt = v;
+        }
+        else if (a == "--probe" || a == "--val") {
+            const char* v = need(a.c_str()); if (!v) return 2;
+            if (!*v) { std::fprintf(stderr, "Error: %s requires a non-empty path\n", a.c_str()); return 2; }
+            val_path = v;
+        }
+        else if (a == "--board") {
+            const char* v = need("--board"); if (!v) return 2;
+            board_str = v; board_given = true;
+        }
+        else if (a == "--turn") {
+            const char* v = need("--turn"); if (!v) return 2;
+            if (!ParseColorToken(v, turn_black)) {
+                std::fprintf(stderr, "Error: --turn must be B/black/X or W/white/O\n"); return 2;
+            }
+        }
+        else if (a == "--human") {
+            const char* v = need("--human"); if (!v) return 2;
+            if (!ParseColorToken(v, human_black)) {
+                std::fprintf(stderr, "Error: --human must be black/B/X or white/W/O\n"); return 2;
+            }
+        }
+        else if (a == "--games") {
+            long long v;
+            if (!NextArgInt(i, argc, argv, "--games", 1, 1000000, v)) return 2;
+            sp_games = int(v);
+        }
+        else if (a == "--seed") {
+            long long v;
+            if (!NextArgInt(i, argc, argv, "--seed", 0, 4294967295LL, v)) return 2;
+            sp_seed = uint32_t(v);
+        }
+        else if (a == "--batch") {
+            long long v;
+            if (!NextArgInt(i, argc, argv, "--batch", 1, kMaxBatch, v)) return 2;
+            batch_size = int(v);
+        }
+        else if (a == "--gsteps") {
+            long long v;
+            if (!NextArgInt(i, argc, argv, "--gsteps", 1, 64, v)) return 2;
+            graph_steps = int(v);
+        }
+        else if (a == "--sims") {
+            long long v;
+            if (!NextArgInt(i, argc, argv, "--sims", 0, 1000000000LL, v)) return 2;
+            max_sims = int(v);
+        }
+        else if (a == "--movetime" || a == "--time-ms") {
+            double v;
+            if (!NextArgDouble(i, argc, argv, a.c_str(), 0.0, true, 1e12, v)) return 2;
+            time_ms = v;
+        }
+        else if (a == "--open-ms") {
+            double v;
+            if (!NextArgDouble(i, argc, argv, "--open-ms", 0.0, true, 1e12, v)) return 2;
+            open_ms = v;
+        }
+        else if (a == "--mid-ms") {
+            double v;
+            if (!NextArgDouble(i, argc, argv, "--mid-ms", 0.0, true, 1e12, v)) return 2;
+            mid_ms = v;
+        }
+        else if (a == "--late-mid-ms") {
+            double v;
+            if (!NextArgDouble(i, argc, argv, "--late-mid-ms", 0.0, true, 1e12, v)) return 2;
+            late_mid_ms = v;
+        }
+        else if (a == "--precliff-ms") {
+            double v;
+            if (!NextArgDouble(i, argc, argv, "--precliff-ms", 0.0, true, 1e12, v)) return 2;
+            precliff_ms = v;
+        }
+        else if (a == "--end-ms") {
+            double v;
+            if (!NextArgDouble(i, argc, argv, "--end-ms", 0.0, true, 1e12, v)) return 2;
+            end_ms = v;
+        }
+        else if (a == "--wdl-cap-frac") {
+            double v;
+            if (!NextArgDouble(i, argc, argv, "--wdl-cap-frac", 0.0, true, 100.0, v)) return 2;
+            wdl_cap_frac = v;
+        }
+        else if (a == "--cpuct") {
+            double v;
+            if (!NextArgDouble(i, argc, argv, "--cpuct", 0.0, false, 1e6, v)) return 2;
+            c_puct = float(v);
+        }
+        else if (a == "--vl-weight") {
+            double v;
+            if (!NextArgDouble(i, argc, argv, "--vl-weight", 0.0, false, 1e6, v)) return 2;
+            vl_weight = float(v);
+        }
+        else if (a == "--fpu-red") {
+            double v;
+            if (!NextArgDouble(i, argc, argv, "--fpu-red", 0.0, false, 2.0, v)) return 2;
+            fpu_red = float(v);
+        }
+        else if (a == "--pol-temp") {
+            double v;
+            if (!NextArgDouble(i, argc, argv, "--pol-temp", 0.0, true, 1e6, v)) return 2;
+            pol_temp = float(v);
+        }
+        else if (a == "--mpc-z") {
+            double v;
+            if (!NextArgDouble(i, argc, argv, "--mpc-z", 0.0, false, 1e6, v)) return 2;
+            mpc_z = float(v);
+        }
+        else if (a == "--mar-blend") {
+            double v;
+            if (!NextArgDouble(i, argc, argv, "--mar-blend", 0.0, false, 1.0, v)) return 2;
+            mar_blend = float(v);
+        }
+        else if (a == "--mar-scale") {
+            double v;
+            if (!NextArgDouble(i, argc, argv, "--mar-scale", 1e-6, false, 1e6, v)) return 2;
+            mar_scale = float(v);
+        }
+        else if (a == "--solver-empties") {
+            long long v;
+            if (!NextArgInt(i, argc, argv, "--solver-empties", 0, 60, v)) return 2;
+            solver_empties = int(v); solver_empties_set = true;
+        }
+        else if (a == "--wdl-empties") {
+            long long v;
+            if (!NextArgInt(i, argc, argv, "--wdl-empties", 0, 60, v)) return 2;
+            wdl_empties = int(v); wdl_empties_set = true;
+        }
+        else if (a == "--mpc-empties") {
+            long long v;
+            if (!NextArgInt(i, argc, argv, "--mpc-empties", 0, 60, v)) return 2;
+            mpc_empties = int(v); mpc_empties_set = true;
+        }
+        else if (a == "--solver-threads") {
+            long long v;
+            if (!NextArgInt(i, argc, argv, "--solver-threads", 1, 256, v)) return 2;
+            solver_threads = int(v);
+        }
+        else {
+            std::fprintf(stderr, "Error: unknown option or argument '%s'\n", a.c_str());
+            return 2;
+        }
     }
-    if (mode == "gtp" && !solver_overridden) { solver_empties = 0; wdl_empties = 0; mpc_empties = 0; }
+
+    if (mode.empty()) { PrintUsage(); return 1; }
+    const bool known_mode = (mode == "test" || mode == "bench" || mode == "eval" ||
+                             mode == "play" || mode == "selfplay" || mode == "gtp");
+    if (!known_mode) {
+        std::fprintf(stderr, "Error: unknown mode '%s'\n", mode.c_str());
+        PrintUsage();
+        return 2;
+    }
+    if (cpu_only && mode != "test" && mode != "eval") {
+        std::fprintf(stderr, "Error: --cpu is only supported for test and eval (mode '%s' requires Metal)\n",
+                     mode.c_str());
+        return 2;
+    }
+    if (mode == "gtp") {
+        if (!solver_empties_set) solver_empties = 0;
+        if (!wdl_empties_set) wdl_empties = 0;
+        if (!mpc_empties_set) mpc_empties = 0;
+    }
+
+    Othello8State cli_board{};
+    if (mode == "eval") cli_board = BuildBoardForEval(board_given, board_str, turn_black);
 
     if (mode == "test" && cpu_only) {
+        // Use the CPU reference loader directly so admission (including Tiny specs)
+        // matches `marsv4_cpu`; reject zero/invalid K and malformed checkpoints there.
+        {
+            std::vector<float> ckpt_params;
+            (void)marsv4::cpu::LoadV4Ckpt(ckpt, ckpt_params);
+        }
         const bool ok = RunDeterministicCpuTests(ckpt, val_path, full_probe, solver_threads);
         std::printf("=====================================================================================================\n");
         std::printf("TEST RESULT (CPU-ONLY): %s\n", ok ? "ALL PASS" : "FAILED");
@@ -1691,8 +2248,7 @@ int main(int argc, char** argv) {
         marsv4::cpu::InitHostGeoTables();
         marsv4::cpu::CpuV4Model cm;
         cm.Load(ckpt);
-        const bool blk = !(turn_str == "W" || turn_str == "w" || turn_str == "white" || turn_str == "O");
-        Othello8State s = board_str.empty() ? Othello8State::Initial() : ParseBoard64(board_str, blk);
+        const Othello8State s = cli_board;
         float mar = 0.0f, logits[65]{};
         marsv4::cpu::CpuV4Model::DumpTap tap{nullptr, nullptr, nullptr, nullptr, nullptr, &mar, logits};
         const auto t0 = std::chrono::steady_clock::now();
@@ -1722,37 +2278,85 @@ int main(int argc, char** argv) {
         bool ok = RunDeterministicCpuTests(ckpt, val_path, full_probe, solver_threads);
         marsv4::cpu::CpuV4Model cm;
         cm.Load(ckpt);
-        auto val = marsv4::cpu::LoadTier1(val_path);
-        const int n_chk = full_probe ? int(val.size()) : std::min<int>(32, int(val.size()));
+        auto val = LoadProbeValidated(val_path);
+        const int n_total = int(val.size());
+        const int n_chk = full_probe ? n_total : std::min<int>(400, n_total);
+        if (n_chk <= 0) throw std::runtime_error("Metal parity requires at least one probe board");
         std::vector<uint64_t> hm(n_chk), ho(n_chk);
         for (int i = 0; i < n_chk; ++i) { hm[i] = val[i].my; ho[i] = val[i].opp; }
         std::vector<float> glgs(size_t(n_chk) * 65), gvs(n_chk);
         eng.EvalBatchRaw(hm.data(), ho.data(), n_chk, glgs.data(), gvs.data());
-        double max_dv = 0.0, mean_dv = 0.0;
-        int top1_match = 0;
+
+        // Explicit measured tolerances for the FP16-state Metal path vs FP32 CPU reference.
+        constexpr double kMaxValueErr   = 0.02;
+        constexpr double kMeanValueErr  = 0.01;
+        constexpr double kMaxLogitErr   = 0.5;
+        constexpr double kMeanLogitErr  = 0.1;
+        constexpr double kMaxMarginErr  = 0.5;
+
+        double max_dv = 0.0, sum_dv = 0.0;
+        double max_dl = 0.0, sum_dl = 0.0, max_dm = 0.0;
+        long long n_logits = 0;
+        int top1_match = 0, n_leg = 0;
+        bool finite_ok = true;
         for (int i = 0; i < n_chk; ++i) {
             Othello8State st; st.my = hm[i]; st.opp = ho[i]; st.black_to_move = true;
             float clgs[65]{};
             marsv4::cpu::CpuV4Model::DumpTap tap{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, clgs};
-            auto cpv = cm.Eval(st, 1.0f, &tap);
-            const double dv = std::fabs(double(gvs[i]) - double(cpv.value));
-            max_dv = std::max(max_dv, dv);
-            mean_dv += dv;
-            const uint64_t leg = st.LegalMask();
-            int cg = -1, cc = -1; float bg = -1e30f, bc = -1e30f;
-            for (int sq = 0; sq < 64; ++sq) if (leg & (1ULL << sq)) {
-                if (glgs[size_t(i) * 65 + sq] > bg) { bg = glgs[size_t(i) * 65 + sq]; cg = sq; }
-                if (clgs[sq] > bc) { bc = clgs[sq]; cc = sq; }
+            const PolicyValue cpv = cm.Eval(st, 1.0f, &tap);
+            const float* gl = &glgs[size_t(i) * 65];
+            if (!std::isfinite(gvs[i]) || !std::isfinite(cpv.value)) finite_ok = false;
+            for (int sq = 0; sq < 65; ++sq) {
+                if (!std::isfinite(gl[sq]) || !std::isfinite(clgs[sq])) {
+                    finite_ok = false;
+                }
+                const double dl = std::fabs(double(gl[sq]) - double(clgs[sq]));
+                if (std::isfinite(dl)) {
+                    max_dl = std::max(max_dl, dl);
+                    sum_dl += dl;
+                }
+                ++n_logits;
             }
-            if (cg == cc) ++top1_match;
+            if (std::isfinite(gvs[i]) && std::isfinite(cpv.value)) {
+                const double dv = std::fabs(double(gvs[i]) - double(cpv.value));
+                max_dv = std::max(max_dv, dv);
+                sum_dv += dv;
+            }
+            const uint64_t leg = st.LegalMask();
+            if (leg) {
+                ++n_leg;
+                int gsq = -1, csq = -1;
+                float g1 = -1e30f, g2 = -1e30f, c1 = -1e30f, c2 = -1e30f;
+                for (int sq = 0; sq < 64; ++sq) if (leg & (1ULL << sq)) {
+                    const float gv = gl[sq], cv = clgs[sq];
+                    if (gv > g1) { g2 = g1; g1 = gv; gsq = sq; } else if (gv > g2) { g2 = gv; }
+                    if (cv > c1) { c2 = c1; c1 = cv; csq = sq; } else if (cv > c2) { c2 = cv; }
+                }
+                if (gsq == csq) ++top1_match;
+                if (__builtin_popcountll(leg) >= 2 && std::isfinite(g1) && std::isfinite(g2) &&
+                    std::isfinite(c1) && std::isfinite(c2)) {
+                    max_dm = std::max(max_dm, std::fabs(double(g1 - g2) - double(c1 - c2)));
+                }
+            }
         }
-        mean_dv /= double(std::max(1, n_chk));
-        const bool g_ok = (max_dv < 0.02 && top1_match >= n_chk - 1);
-        std::printf("  [Metal-vs-CPU Parity (%s)] n=%d Top1=%d/%d | mean|dV|=%.2e max|dV|=%.2e -> [%s]\n",
-                    eng.DeviceName().c_str(), n_chk, top1_match, n_chk, mean_dv, max_dv, g_ok ? "PASS" : "FAIL");
+        const double mean_dv = sum_dv / double(n_chk);
+        const double mean_dl = (n_logits > 0) ? (sum_dl / double(n_logits)) : 1e9;
+        const int allowed_top1_miss = n_leg / 100; // <=1% of legal positions
+        const bool top1_ok = (n_leg > 0) ? (top1_match >= n_leg - allowed_top1_miss) : true;
+        const bool g_ok = (n_chk > 0) && finite_ok &&
+                          (max_dv <= kMaxValueErr) && (mean_dv <= kMeanValueErr) &&
+                          (max_dl <= kMaxLogitErr) && (mean_dl <= kMeanLogitErr) &&
+                          (max_dm <= kMaxMarginErr) && top1_ok;
+        std::printf("  [Metal-vs-CPU Parity (%s | measured tolerance, n=%d/%d, FP16-state Metal vs FP32 CPU)]\n",
+                    eng.DeviceName().c_str(), n_chk, n_total);
+        std::printf("      Top1=%d/%d finite=%s | mean|dV|=%.2e max|dV|=%.2e (tol %.2g/%.2g)\n",
+                    top1_match, n_leg, finite_ok ? "yes" : "NO", mean_dv, max_dv, kMeanValueErr, kMaxValueErr);
+        std::printf("      mean|dLogit|=%.2e max|dLogit|=%.2e (tol %.2g/%.2g) max|dMargin|=%.2e (tol %.2g) -> [%s]\n",
+                    mean_dl, max_dl, kMeanLogitErr, kMaxLogitErr, max_dm, kMaxMarginErr, g_ok ? "PASS" : "FAIL");
         ok = ok && g_ok;
         std::printf("=====================================================================================================\n");
-        std::printf("TEST RESULT (CPU + METAL): %s\n", ok ? "ALL PASS" : "FAILED");
+        std::printf("TEST RESULT (CPU + METAL, %s, %.2f GiB buffers): %s\n", eng.DeviceName().c_str(),
+                    eng.AllocatedGiB(), ok ? "ALL PASS" : "FAILED");
         return ok ? 0 : 1;
     }
 
@@ -1760,13 +2364,23 @@ int main(int argc, char** argv) {
         marsv4::cpu::InitHostGeoTables();
         marsv4::cpu::CpuV4Model cm;
         cm.Load(ckpt);
-        auto val = marsv4::cpu::LoadTier1(val_path);
+        auto val = LoadProbeValidated(val_path);
         const int N = int(val.size());
+        if (N <= 0) throw std::runtime_error("Bench requires at least one probe board");
+        const int B = eng.max_B; // engine-clamped effective MCTS/bench batch (1..256)
         std::vector<uint64_t> hm(N), ho(N);
         for (int i = 0; i < N; ++i) { hm[i] = val[i].my; ho[i] = val[i].opp; }
         std::vector<float> lgs(size_t(N) * 65), vs(N);
 
         eng.EvalBatchRaw(hm.data(), ho.data(), N, lgs.data(), vs.data());
+        bool metal_finite = true;
+        for (int i = 0; i < N; ++i) {
+            if (!std::isfinite(vs[i])) metal_finite = false;
+            for (int sq = 0; sq < 65; ++sq)
+                if (!std::isfinite(lgs[size_t(i) * 65 + sq])) metal_finite = false;
+        }
+        if (!metal_finite) throw std::runtime_error("Bench: non-finite Metal forward output");
+
         int leg_ok = 0, t1 = 0, nr = 0, vs_ok = 0, vn = 0;
         double mae = 0;
         for (int i = 0; i < N; ++i) {
@@ -1784,20 +2398,30 @@ int main(int argc, char** argv) {
         }
 
         const int n_par = std::min(64, N);
-        double par_max_dv = 0.0, par_mean_dv = 0.0;
+        double par_max_dv = 0.0, par_mean_dv = 0.0, par_max_dl = 0.0;
         int par_t1 = 0;
+        bool par_finite = true;
         for (int i = 0; i < n_par; ++i) {
             Othello8State st; st.my = hm[i]; st.opp = ho[i]; st.black_to_move = true;
             float clgs[65]{};
             marsv4::cpu::CpuV4Model::DumpTap tap{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, clgs};
-            auto cpv = cm.Eval(st, 1.0f, &tap);
+            const PolicyValue cpv = cm.Eval(st, 1.0f, &tap);
+            if (!std::isfinite(cpv.value)) par_finite = false;
             const double dv = std::fabs(double(vs[i]) - double(cpv.value));
-            par_max_dv = std::max(par_max_dv, dv);
-            par_mean_dv += dv;
+            if (std::isfinite(dv)) {
+                par_max_dv = std::max(par_max_dv, dv);
+                par_mean_dv += dv;
+            }
+            const float* gl = &lgs[size_t(i) * 65];
+            for (int sq = 0; sq < 65; ++sq) {
+                if (!std::isfinite(clgs[sq])) par_finite = false;
+                const double dl = std::fabs(double(gl[sq]) - double(clgs[sq]));
+                if (std::isfinite(dl)) par_max_dl = std::max(par_max_dl, dl);
+            }
             const uint64_t leg = st.LegalMask();
             int cg = -1, cc = -1; float bg = -1e30f, bc = -1e30f;
             for (int sq = 0; sq < 64; ++sq) if (leg & (1ULL << sq)) {
-                if (lgs[size_t(i) * 65 + sq] > bg) { bg = lgs[size_t(i) * 65 + sq]; cg = sq; }
+                if (gl[sq] > bg) { bg = gl[sq]; cg = sq; }
                 if (clgs[sq] > bc) { bc = clgs[sq]; cc = sq; }
             }
             if (cg == cc) ++par_t1;
@@ -1805,51 +2429,55 @@ int main(int argc, char** argv) {
         par_mean_dv /= double(std::max(1, n_par));
 
         std::printf("=====================================================================================================\n");
-        std::printf("MARS v4 METAL [%s | %s | %d params = %.2f KB Q1.15 / %.2f KB INT8] (B=%d, K=%d+%d+Km%d)\n",
+        std::printf("MARS v4 METAL [%s | %s | %d params = %.2f KB Q1.15 / %.2f KB INT8] (B=%d, K=%d+%d+Km%d, %.2f GiB buffers)\n",
                     eng.DeviceName().c_str(), eng.spec_name.c_str(), eng.total_params,
                     eng.total_params * 2.0 / 1024.0, eng.total_params / 1024.0,
-                    batch_size, eng.wo.K1, eng.wo.K2, eng.wo.Km);
+                    B, eng.wo.K1, eng.wo.K2, eng.wo.Km, eng.AllocatedGiB());
         std::printf("  [Metal Probe %3d   ] Leg=%5.1f%% Top1=%5.1f%% Near=%5.1f%% | ValS=%5.1f%% MAE=%.4f\n",
-                    N, 100.0 * leg_ok / N, 100.0 * t1 / N, 100.0 * nr / N, 100.0 * vs_ok / std::max(1, vn), mae / N);
-        std::printf("  [Metal-vs-CPU Par  ] n=%2d Top1=%2d/%2d | mean|dV|=%.2e max|dV|=%.2e\n",
-                    n_par, par_t1, n_par, par_mean_dv, par_max_dv);
+                    N, 100.0 * leg_ok / N, 100.0 * t1 / N, 100.0 * nr / N,
+                    100.0 * vs_ok / std::max(1, vn), mae / N);
+        std::printf("  [Metal-vs-CPU Par  ] n=%2d/%d finite=%s Top1=%2d/%2d | mean|dV|=%.2e max|dV|=%.2e max|dLogit|=%.2e\n",
+                    n_par, N, par_finite ? "yes" : "NO", par_t1, n_par, par_mean_dv, par_max_dv, par_max_dl);
 
-        // Raw batched forward throughput (100 batches encoded in a single command buffer)
+        // Raw batched forward throughput (100 batches encoded in a single command buffer).
+        // Fill B slots cyclically when N < B so no read past the probe vectors can occur.
         @autoreleasepool {
             MctsCtrl* ctrl = static_cast<MctsCtrl*>(eng.b_ctrl.contents);
-            std::memcpy(eng.b_batch_my.contents,  hm.data(), size_t(batch_size) * sizeof(uint64_t));
-            std::memcpy(eng.b_batch_opp.contents, ho.data(), size_t(batch_size) * sizeof(uint64_t));
-            ctrl->batch_n = batch_size;
+            std::vector<uint64_t> hm_b(B), ho_b(B);
+            for (int i = 0; i < B; ++i) { hm_b[i] = hm[i % N]; ho_b[i] = ho[i % N]; }
+            std::memcpy(eng.b_batch_my.contents,  hm_b.data(), size_t(B) * sizeof(uint64_t));
+            std::memcpy(eng.b_batch_opp.contents, ho_b.data(), size_t(B) * sizeof(uint64_t));
+            ctrl->batch_n = B;
             // Warmup
             {
                 id<MTLCommandBuffer> cb = [eng.queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                eng.EncodeForward(enc, batch_size);
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                id<MTLComputeCommandEncoder> enc = eng.MakeEncoder(cb, "bench warmup");
+                eng.EncodeForward(enc, B);
+                [enc endEncoding]; [cb commit]; eng.WaitChecked(cb, "bench warmup");
             }
             const int n_iters = 100;
             const auto tf0 = std::chrono::steady_clock::now();
             {
                 id<MTLCommandBuffer> cb = [eng.queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                for (int it = 0; it < n_iters; ++it) eng.EncodeForward(enc, batch_size);
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                id<MTLComputeCommandEncoder> enc = eng.MakeEncoder(cb, "bench forward throughput");
+                for (int it = 0; it < n_iters; ++it) eng.EncodeForward(enc, B);
+                [enc endEncoding]; [cb commit]; eng.WaitChecked(cb, "bench forward throughput");
             }
             const double fwd_ms = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count() / double(n_iters);
 
             auto time_mtl = [&](auto fn) -> double {
                 {
                     id<MTLCommandBuffer> cb = [eng.queue commandBuffer];
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    id<MTLComputeCommandEncoder> enc = eng.MakeEncoder(cb, "bench kernel warmup");
                     fn(enc);
-                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    [enc endEncoding]; [cb commit]; eng.WaitChecked(cb, "bench kernel warmup");
                 }
                 const auto s0 = std::chrono::steady_clock::now();
                 {
                     id<MTLCommandBuffer> cb = [eng.queue commandBuffer];
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    id<MTLComputeCommandEncoder> enc = eng.MakeEncoder(cb, "bench kernel timing");
                     for (int it = 0; it < n_iters; ++it) fn(enc);
-                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    [enc endEncoding]; [cb commit]; eng.WaitChecked(cb, "bench kernel timing");
                 }
                 return 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - s0).count() / double(n_iters);
             };
@@ -1863,14 +2491,14 @@ int main(int argc, char** argv) {
                 [enc setBuffer:eng.b_gcode offset:0 atIndex:8]; [enc setBuffer:eng.b_leg_my offset:0 atIndex:9];
                 [enc setBuffer:eng.b_leg_opp offset:0 atIndex:10]; [enc setBuffer:eng.b_S0 offset:0 atIndex:11];
                 [enc setBuffer:eng.b_Scur offset:0 atIndex:12];
-                [enc dispatchThreadgroups:MTLSizeMake(batch_size, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             });
             const double t_axs0 = time_mtl([&](id<MTLComputeCommandEncoder> enc) {
                 [enc setComputePipelineState:eng.pso_axs0];
                 [enc setBuffer:eng.b_S0 offset:0 atIndex:0]; [enc setBuffer:eng.b_ctrl offset:0 atIndex:1];
                 [enc setBuffer:eng.b_wo offset:0 atIndex:2]; [enc setBuffer:eng.b_wh offset:0 atIndex:3];
                 [enc setBuffer:eng.b_ax_s0[0] offset:0 atIndex:4]; [enc setBuffer:eng.b_ax_s0[1] offset:0 atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(batch_size, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             });
             const double t_attn = time_mtl([&](id<MTLComputeCommandEncoder> enc) {
                 [enc setComputePipelineState:eng.pso_attn];
@@ -1878,7 +2506,7 @@ int main(int argc, char** argv) {
                 [enc setBuffer:eng.b_wo offset:0 atIndex:2]; [enc setBytes:&sp0 length:sizeof(sp0) atIndex:3];
                 [enc setBuffer:eng.b_wf offset:0 atIndex:4]; [enc setBuffer:eng.b_wh offset:0 atIndex:5];
                 [enc setBuffer:eng.b_gcode offset:0 atIndex:6]; [enc setBuffer:eng.b_Smid offset:0 atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(batch_size * kH, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(B * kH, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             });
             const double t_reac = time_mtl([&](id<MTLComputeCommandEncoder> enc) {
                 [enc setComputePipelineState:eng.pso_react];
@@ -1886,7 +2514,7 @@ int main(int argc, char** argv) {
                 [enc setBuffer:eng.b_ctrl offset:0 atIndex:2]; [enc setBuffer:eng.b_wo offset:0 atIndex:3];
                 [enc setBytes:&sp0 length:sizeof(sp0) atIndex:4]; [enc setBuffer:eng.b_wf offset:0 atIndex:5];
                 [enc setBuffer:eng.b_wh offset:0 atIndex:6]; [enc setBuffer:eng.b_Sout offset:0 atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(batch_size, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             });
             const double t_vc = time_mtl([&](id<MTLComputeCommandEncoder> enc) {
                 [enc setComputePipelineState:eng.pso_vcycle];
@@ -1894,7 +2522,7 @@ int main(int argc, char** argv) {
                 [enc setBuffer:eng.b_ctrl offset:0 atIndex:2]; [enc setBuffer:eng.b_geo offset:0 atIndex:3];
                 [enc setBuffer:eng.b_wo offset:0 atIndex:4]; [enc setBuffer:eng.b_wf offset:0 atIndex:5];
                 [enc setBuffer:eng.b_Sout offset:0 atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(((batch_size + 3) / 4) * kH, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(((B + 3) / 4) * kH, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             });
             const double t_ro = time_mtl([&](id<MTLComputeCommandEncoder> enc) {
                 [enc setComputePipelineState:eng.pso_ro];
@@ -1903,11 +2531,12 @@ int main(int argc, char** argv) {
                 [enc setBuffer:eng.b_geo offset:0 atIndex:4]; [enc setBuffer:eng.b_wo offset:0 atIndex:5];
                 [enc setBuffer:eng.b_wf offset:0 atIndex:6]; [enc setBuffer:eng.b_wh offset:0 atIndex:7];
                 [enc setBuffer:eng.b_logits offset:0 atIndex:8]; [enc setBuffer:eng.b_val offset:0 atIndex:9];
-                [enc dispatchThreadgroups:MTLSizeMake(batch_size, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             });
             const int Kt = eng.wo.K1 + eng.wo.K2;
             std::printf("  [Metal MMA Forward ] B=%3d: %.3f ms/batch (%.1f K bd/s!) | L0=%.3f AxS0=%.3f %d*Attn=%.3f %d*React=%.3f VC=%.3f RO=%.3f ms\n",
-                        batch_size, fwd_ms, double(batch_size) / fwd_ms, t_l0, t_axs0, Kt, Kt * t_attn, Kt, Kt * t_reac, t_vc, t_ro);
+                        B, fwd_ms, double(B) / std::max(1e-6, fwd_ms),
+                        t_l0, t_axs0, Kt, Kt * t_attn, Kt, Kt * t_reac, t_vc, t_ro);
         }
 
         Othello8State mid = Othello8State::Initial();
@@ -1922,27 +2551,28 @@ int main(int argc, char** argv) {
         eng.ClearCache(); auto r10k = eng.Search(mid, 10000, 0.0, false);
         eng.ClearCache(); auto rmt  = eng.Search(mid, 0, time_ms, false);
         std::printf("  [COLD MCTS  1,000s ] %6d sims in %6.2f ms (%6.1f K/s) | fill=%4.1f/%d nodes=%6d | mv=%s Q=%+.3f PV=%s\n",
-                    r1k.sims, r1k.ms, r1k.sims / r1k.ms, r1k.fill, batch_size, r1k.nodes,
+                    r1k.sims, r1k.ms, r1k.sims / std::max(1e-6, r1k.ms), r1k.fill, B, r1k.nodes,
                     SquareToCoord(r1k.best_move).c_str(), r1k.root_q, FormatPv(r1k.pv_moves, r1k.pv_len).c_str());
         std::printf("  [COLD MCTS 10,000s ] %6d sims in %6.2f ms (%6.1f K/s) | fill=%4.1f/%d nodes=%6d | mv=%s Q=%+.3f PV=%s\n",
-                    r10k.sims, r10k.ms, r10k.sims / r10k.ms, r10k.fill, batch_size, r10k.nodes,
+                    r10k.sims, r10k.ms, r10k.sims / std::max(1e-6, r10k.ms), r10k.fill, B, r10k.nodes,
                     SquareToCoord(r10k.best_move).c_str(), r10k.root_q, FormatPv(r10k.pv_moves, r10k.pv_len).c_str());
         std::printf("  [COLD MCTS %4.0f ms ] %6d sims in %6.2f ms (%6.1f K/s) | fill=%4.1f/%d nodes=%6d | mv=%s Q=%+.3f PV=%s\n",
-                    time_ms, rmt.sims, rmt.ms, rmt.sims / rmt.ms, rmt.fill, batch_size, rmt.nodes,
+                    time_ms, rmt.sims, rmt.ms, rmt.sims / std::max(1e-6, rmt.ms), rmt.fill, B, rmt.nodes,
                     SquareToCoord(rmt.best_move).c_str(), rmt.root_q, FormatPv(rmt.pv_moves, rmt.pv_len).c_str());
+        std::printf("  [Unified Memory ] %.2f GiB forward+MCTS buffers allocated (lazy MCTS arena)\n", eng.AllocatedGiB());
         std::printf("=====================================================================================================\n");
         return 0;
     }
 
     if (mode == "eval") {
-        const bool blk = !(turn_str == "W" || turn_str == "w" || turn_str == "white" || turn_str == "O");
-        Othello8State s = board_str.empty() ? Othello8State::Initial() : ParseBoard64(board_str, blk);
+        const Othello8State s = cli_board;
         (void)eng.Search(s, 32, 0.0, false);
         eng.ClearCache();
         auto r = eng.Search(s, max_sims, max_sims > 0 ? 0.0 : time_ms, false, use_lcb);
         std::printf("%s", FormatOthello8BoardAscii(s).c_str());
-        std::printf("Engine: Mars v4 Metal GPU-MCTS (%s, B=%d) | %d sims in %.2f ms (%.1f K sims/s)\n",
-                    eng.DeviceName().c_str(), batch_size, r.sims, r.ms, r.sims / std::max(1e-6, r.ms));
+        std::printf("Engine: Mars v4 Metal GPU-MCTS (%s, B=%d, %.2f GiB buffers) | %d sims in %.2f ms (%.1f K sims/s)\n",
+                    eng.DeviceName().c_str(), eng.max_B, eng.AllocatedGiB(),
+                    r.sims, r.ms, r.sims / std::max(1e-6, r.ms));
         std::printf("Best move: %s | Value: %+.4f (winrate %.1f%%) | Est. Margin: %+.1f discs\n",
                     SquareToCoord(r.best_move).c_str(), r.root_q, 50.0 * (1.0 + r.root_q),
                     EstDiscMarginFromQ(r.root_q));
@@ -1952,15 +2582,15 @@ int main(int argc, char** argv) {
     }
 
     if (mode == "play") {
-        const bool human_black = !(human_str == "white" || human_str == "W" || human_str == "w");
         std::unique_ptr<ExactEndgameSolver> solver;
         if (solver_empties > 0 || wdl_empties > 0) solver = std::make_unique<ExactEndgameSolver>(solver_threads);
         Othello8State s = Othello8State::Initial();
         (void)eng.Search(s, 32, 0.0, false);
         eng.ClearCache();
         int last_sq = -1;
-        std::printf("Mars v4 Interactive Othello (Metal GPU-MCTS on %s, movetime=%.0f ms, Ex%d+WDL%d) | You play %s\n",
-                    eng.DeviceName().c_str(), time_ms, solver_empties, wdl_empties, human_black ? "Black (X)" : "White (O)");
+        std::printf("Mars v4 Interactive Othello (Metal GPU-MCTS on %s, %.2f GiB buffers, movetime=%.0f ms, Ex%d+WDL%d) | You play %s\n",
+                    eng.DeviceName().c_str(), eng.AllocatedGiB(), time_ms, solver_empties, wdl_empties,
+                    human_black ? "Black (X)" : "White (O)");
         while (!s.IsTerminal()) {
             std::printf("\n%s", FormatOthello8BoardAscii(s, last_sq).c_str());
             uint64_t leg = s.LegalMask();
@@ -1982,32 +2612,76 @@ int main(int argc, char** argv) {
                 s = s.Apply(mv); last_sq = mv;
             } else {
                 const int emp = s.EmptyCount();
-                int mv = -1; bool solved = false;
+                const double move_budget_ms = time_ms;
+                int mv = -1, known_mv = -1;
+                bool solved = false;
+                double solver_spent_ms = 0.0;
+                auto elapsed_ms = [](std::chrono::steady_clock::time_point t0) {
+                    return 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                };
                 if (solver && emp <= solver_empties) {
-                    auto t0 = std::chrono::steady_clock::now();
-                    int sc = 0; mv = solver->SolveBestMove(s, sc);
-                    double ms = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                    std::printf("Mars v4 plays %s [EXACT SOLVER] | score=%+d discs | %.2f ms\n", SquareToCoord(mv).c_str(), sc, ms);
-                    solved = true;
-                } else if (solver && emp <= wdl_empties) {
-                    auto t0 = std::chrono::steady_clock::now();
-                    int wdl = 0; int wmv = solver->SolveWdlBestMove(s, wdl, nullptr, time_ms);
-                    double ms = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                    if (wdl >= 0) {
-                        mv = wmv;
-                        std::printf("Mars v4 plays %s [EXACT WDL=%s] | %.2f ms\n",
-                                    SquareToCoord(mv).c_str(), wdl > 0 ? "PROVEN WIN" : "PROVEN DRAW", ms);
+                    const double budget_ms = std::max(0.0, move_budget_ms - solver_spent_ms);
+                    bool timed_out = true;
+                    int sc = 0;
+                    int smv = -1;
+                    double ms = 0.0;
+                    if (budget_ms > 0.0) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        smv = solver->SolveBestMove(s, sc, nullptr, nullptr, budget_ms, &timed_out);
+                        ms = elapsed_ms(t0);
+                    }
+                    solver_spent_ms += ms;
+                    if (smv >= 0 && smv < 64 && (leg & (1ULL << smv))) known_mv = smv;
+                    if (!timed_out && known_mv >= 0) {
+                        mv = known_mv;
+                        std::printf("Mars v4 plays %s [EXACT SOLVER] | score=%+d discs | %.2f ms\n",
+                                    SquareToCoord(mv).c_str(), sc, ms);
                         solved = true;
                     }
                 }
-                if (!solved) {
-                    auto r = eng.Search(s, max_sims, max_sims > 0 ? 0.0 : time_ms, reuse_tree, use_lcb);
-                    mv = r.best_move;
-                    std::printf("Mars v4 plays %s | val=%+.3f (win %.1f%%, margin %+.1fd) | %d sims in %.1f ms (%.1f K/s) | PV: %s\n",
-                                SquareToCoord(mv).c_str(), r.root_q, 50.0 * (1.0 + r.root_q),
-                                EstDiscMarginFromQ(r.root_q), r.sims, r.ms, r.sims / std::max(1e-6, r.ms),
-                                FormatPv(r.pv_moves, r.pv_len).c_str());
+                if (!solved && solver && emp <= wdl_empties) {
+                    const double rem_budget = std::max(0.0, move_budget_ms - solver_spent_ms);
+                    if (rem_budget > 0.0) {
+                        bool wdl_timed_out = false;
+                        int wdl = 0;
+                        const auto t0 = std::chrono::steady_clock::now();
+                        const int wmv = solver->SolveWdlBestMove(s, wdl, nullptr, rem_budget,
+                                                                 nullptr, nullptr, 0.0f, &wdl_timed_out);
+                        const double ms = elapsed_ms(t0);
+                        solver_spent_ms += ms;
+                        if (!wdl_timed_out && wdl >= 0 && wmv >= 0 && wmv < 64 && (leg & (1ULL << wmv))) {
+                            mv = wmv;
+                            known_mv = wmv;
+                            std::printf("Mars v4 plays %s [EXACT WDL=%s] | %.2f ms\n",
+                                        SquareToCoord(mv).c_str(), wdl > 0 ? "PROVEN WIN" : "PROVEN DRAW", ms);
+                            solved = true;
+                        } else if (wmv >= 0 && wmv < 64 && (leg & (1ULL << wmv)) && known_mv < 0) {
+                            known_mv = wmv;
+                        }
+                    }
                 }
+                if (!solved) {
+                    const double rem_ms = std::max(0.0, move_budget_ms - solver_spent_ms);
+                    if (max_sims <= 0 && rem_ms <= 0.0) {
+                        mv = (known_mv >= 0 && known_mv < 64 && (leg & (1ULL << known_mv)))
+                                 ? known_mv : __builtin_ctzll(leg);
+                        std::printf("Mars v4 plays %s (clock exhausted; best known legal)\n",
+                                    SquareToCoord(mv).c_str());
+                    } else {
+                        auto r = eng.Search(s, max_sims, max_sims > 0 ? 0.0 : rem_ms, reuse_tree, use_lcb);
+                        mv = r.best_move;
+                        if (mv < 0 || mv >= 64 || !(leg & (1ULL << mv)))
+                            mv = (known_mv >= 0 && known_mv < 64 && (leg & (1ULL << known_mv)))
+                                     ? known_mv : __builtin_ctzll(leg);
+                        std::printf("Mars v4 plays %s | val=%+.3f (win %.1f%%, margin %+.1fd) | %d sims in %.1f ms (%.1f K/s) | PV: %s\n",
+                                    SquareToCoord(mv).c_str(), r.root_q, 50.0 * (1.0 + r.root_q),
+                                    EstDiscMarginFromQ(r.root_q), r.sims, r.ms, r.sims / std::max(1e-6, r.ms),
+                                    FormatPv(r.pv_moves, r.pv_len).c_str());
+                    }
+                }
+                if (mv < 0 || mv >= 64 || !(leg & (1ULL << mv)))
+                    mv = (known_mv >= 0 && known_mv < 64 && (leg & (1ULL << known_mv)))
+                             ? known_mv : __builtin_ctzll(leg);
                 s = s.Apply(mv); last_sq = mv;
             }
         }
@@ -2024,7 +2698,8 @@ int main(int argc, char** argv) {
             Othello8State s = Othello8State::Initial();
             std::string opening;
             for (int r = 0; r < 2 && !s.IsTerminal(); ++r) {
-                int mv = PickRandomMove(s, rng);
+                const uint64_t leg0 = s.LegalMask();
+                const int mv = leg0 ? PickRandomMove(s, rng) : -1;
                 opening += SquareToCoord(mv);
                 if (r == 0) opening += ' ';
                 s = s.Apply(mv);
@@ -2036,7 +2711,9 @@ int main(int argc, char** argv) {
                 if (__builtin_popcountll(leg) == 1) { s = s.Apply(__builtin_ctzll(leg)); ++plies; continue; }
                 auto r = eng.Search(s, max_sims, max_sims > 0 ? 0.0 : time_ms, false, use_lcb);
                 tot_sims += uint64_t(r.sims); tot_ms += r.ms;
-                s = s.Apply(r.best_move); ++plies;
+                int mv = r.best_move;
+                if (mv < 0 || mv >= 64 || !(leg & (1ULL << mv))) mv = __builtin_ctzll(leg);
+                s = s.Apply(mv); ++plies;
             }
             std::printf("Self-Play Game %d/%d [open: %s]: Black(X) %2d - %2d White(O) | %2d moves | %.1f K sims/s (%.1f ms/mv)\n",
                         g + 1, sp_games, opening.c_str(), s.BlackCount(), s.WhiteCount(), plies,
@@ -2066,131 +2743,312 @@ int main(int argc, char** argv) {
             return mid_ms;
         };
 
+        auto gtp_ok = [](const std::string& body) {
+            if (body.empty()) std::printf("= \n\n");
+            else std::printf("= %s\n\n", body.c_str());
+            std::fflush(stdout);
+        };
+        auto gtp_err = [](const std::string& msg) {
+            std::printf("? %s\n\n", msg.c_str());
+            std::fflush(stdout);
+        };
+
         double time_bank_ms = 0.0;
         std::string line;
-        while (std::getline(std::cin, line)) {
-            std::istringstream iss(line);
-            std::string cmd;
-            if (!(iss >> cmd)) continue;
-            if (cmd == "clear_board") {
-                s = Othello8State::Initial(); time_bank_ms = 0.0;
-                std::printf("= \n\n"); std::fflush(stdout);
-            } else if (cmd == "set_bb") {
-                std::string hs_my, hs_opp; iss >> hs_my >> hs_opp;
-                s.my = std::stoull(hs_my, nullptr, 16); s.opp = std::stoull(hs_opp, nullptr, 16);
-                s.black_to_move = true; time_bank_ms = 0.0;
-                std::printf("= \n\n"); std::fflush(stdout);
-            } else if (cmd == "play") {
-                std::string col, mvs; iss >> col >> mvs;
-                int mv = -1;
-                if (mvs != "pass" && mvs != "PASS" && mvs.size() >= 2)
-                    mv = (mvs[1] - '1') * 8 + ((mvs[0] | 32) - 'a');
-                s = s.Apply(mv); std::printf("= \n\n"); std::fflush(stdout);
-            } else if (cmd == "genmove") {
-                const uint64_t leg = s.LegalMask();
-                if (!leg) { s = s.Apply(-1); std::printf("= pass\n\n"); std::fflush(stdout); }
-                else if (__builtin_popcountll(leg) == 1) {
-                    const int mv = __builtin_ctzll(leg);
-                    s = s.Apply(mv);
-                    std::printf("= %c%d\n\n", char('a' + (mv & 7)), 1 + (mv >> 3)); std::fflush(stdout);
-                } else {
-                    const int emp = s.EmptyCount();
-                    int mv = -1; bool solved = false;
-                    double wdl_spent_ms = 0.0;
-                    if (solver && emp <= solver_empties) {
-                        const float* prio = nullptr;
-                        const float* cvals = nullptr;
-                        if (emp >= 15) {
-                            uint64_t* bm = eng.BatchMyPtr(); uint64_t* bo = eng.BatchOppPtr();
-                            bm[0] = s.my; bo[0] = s.opp;
-                            int nc = 0; uint64_t r = leg;
-                            while (r) {
-                                const int sq = __builtin_ctzll(r); r &= r - 1;
-                                const uint64_t fl = ExactEndgameSolver::FlipsSimd(s.my, s.opp, sq);
-                                bm[1 + nc] = s.opp & ~fl;
-                                bo[1 + nc] = s.my | (1ULL << sq) | fl;
-                                ++nc;
-                            }
-                            eng.EvalBatchFast(1 + nc);
-                            prio = eng.LogitsPtr(); cvals = eng.ValPtr() + 1;
+        bool quit = false;
+        while (!quit && std::getline(std::cin, line)) {
+            try {
+                const size_t hash_pos = line.find('#');
+                if (hash_pos != std::string::npos) line.erase(hash_pos);
+                std::istringstream iss(line);
+                std::string cmd;
+                if (!(iss >> cmd)) continue;
+                if (cmd == "protocol_version") {
+                    gtp_ok("2");
+                } else if (cmd == "name") {
+                    gtp_ok("Mars v4 Metal");
+                } else if (cmd == "version") {
+                    gtp_ok("4.0");
+                } else if (cmd == "list_commands") {
+                    gtp_ok(GtpCommandListText());
+                } else if (cmd == "known_command") {
+                    std::string c;
+                    if (!(iss >> c)) gtp_err("syntax error: known_command <command>");
+                    else gtp_ok(IsKnownGtpCommand(c) ? "true" : "false");
+                } else if (cmd == "boardsize") {
+                    std::string n_tok;
+                    long long n = 0;
+                    if (!(iss >> n_tok) || !ParseStrictLong(n_tok.c_str(), n)) {
+                        gtp_err("syntax error: boardsize <n>");
+                    } else if (n != 8) {
+                        gtp_err("unacceptable boardsize");
+                    } else {
+                        s = Othello8State::Initial();
+                        time_bank_ms = 0.0;
+                        gtp_ok("");
+                    }
+                } else if (cmd == "clear_board") {
+                    s = Othello8State::Initial();
+                    time_bank_ms = 0.0;
+                    gtp_ok("");
+                } else if (cmd == "showboard") {
+                    std::string bd = FormatOthello8BoardAscii(s);
+                    while (!bd.empty() && bd.back() == '\n') bd.pop_back();
+                    gtp_ok(bd);
+                } else if (cmd == "time_settings") {
+                    std::string a1, a2, a3;
+                    double v1 = 0.0, v2 = 0.0, v3 = 0.0;
+                    const bool ok_parse = (iss >> a1 >> a2 >> a3) &&
+                        ParseStrictDouble(a1.c_str(), v1) &&
+                        ParseStrictDouble(a2.c_str(), v2) &&
+                        ParseStrictDouble(a3.c_str(), v3) &&
+                        v1 >= 0.0 && v2 >= 0.0 && v3 >= 0.0;
+                    if (!ok_parse) gtp_err("syntax error: time_settings <main> <byo> <stones>");
+                    else gtp_ok("");
+                } else if (cmd == "set_bb") {
+                    std::string hs_my, hs_opp, col_tok;
+                    uint64_t my = 0, opp = 0;
+                    bool blk = true;
+                    bool ok_parse = (iss >> hs_my >> hs_opp) &&
+                                    ParseHexU64Strict(hs_my, my) &&
+                                    ParseHexU64Strict(hs_opp, opp);
+                    if (ok_parse) {
+                        if (iss >> col_tok) {
+                            if (!ParseColorToken(col_tok, blk)) ok_parse = false;
+                            std::string extra;
+                            if (iss >> extra) ok_parse = false;
                         }
-                        int sc = 0;
-                        mv = solver->SolveBestMove(s, sc, prio, cvals);
-                        solved = true;
-                    } else if (solver && (emp <= wdl_empties || emp <= mpc_empties)) {
-                        const float use_z = (emp <= wdl_empties) ? 0.0f : mpc_z;
-                        uint64_t* bm = eng.BatchMyPtr(); uint64_t* bo = eng.BatchOppPtr();
-                        bm[0] = s.my; bo[0] = s.opp;
-                        int nc = 0; int c_sq[36]; uint64_t c_my[36], c_opp[36]; uint64_t r = leg;
-                        while (r) {
-                            const int sq = __builtin_ctzll(r); r &= r - 1;
-                            const uint64_t fl = ExactEndgameSolver::FlipsSimd(s.my, s.opp, sq);
-                            c_sq[nc] = sq; c_my[nc] = s.opp & ~fl; c_opp[nc] = s.my | (1ULL << sq) | fl;
-                            bm[1 + nc] = c_my[nc]; bo[1 + nc] = c_opp[nc];
-                            ++nc;
+                    }
+                    if (!ok_parse) {
+                        gtp_err("syntax error: set_bb <my_hex> <opp_hex> [B|W]");
+                    } else if ((my & opp) != 0ULL) {
+                        gtp_err("illegal board: overlapping masks");
+                    } else if ((my | opp) == 0ULL) {
+                        gtp_err("illegal board: empty position");
+                    } else {
+                        s.my = my; s.opp = opp; s.black_to_move = blk; s.passed_last = false;
+                        time_bank_ms = 0.0;
+                        gtp_ok("");
+                    }
+                } else if (cmd == "play") {
+                    std::string col, mvstr;
+                    bool blk = true;
+                    if (!(iss >> col >> mvstr)) {
+                        gtp_err("syntax error: play <color> <move>");
+                    } else if (!ParseColorToken(col, blk)) {
+                        gtp_err("invalid color");
+                    } else if (blk != s.black_to_move) {
+                        gtp_err(std::string("illegal move: not ") + (blk ? "black" : "white") + "'s turn");
+                    } else {
+                        const int sq = CoordToSquare(mvstr);
+                        const uint64_t leg = s.LegalMask();
+                        if (sq == -1) {
+                            if (s.IsTerminal()) gtp_err("illegal move: game over");
+                            else if (leg != 0ULL) gtp_err("illegal move: pass not allowed while legal moves exist");
+                            else { s = s.Apply(-1); gtp_ok(""); }
+                        } else if (sq < 0 || sq >= 64) {
+                            gtp_err("invalid coordinate: " + mvstr);
+                        } else if (!(leg & (1ULL << sq))) {
+                            gtp_err("illegal move: " + mvstr);
+                        } else {
+                            s = s.Apply(sq);
+                            gtp_ok("");
                         }
-                        eng.EvalBatchFast(1 + nc);
-                        float root_lgs[65], root_cvals[36];
-                        std::memcpy(root_lgs, eng.LogitsPtr(), sizeof(root_lgs));
-                        const float* vp = eng.ValPtr();
-                        for (int k = 0; k < nc; ++k) root_cvals[k] = vp[1 + k];
-                        float ply1_vals[64][64];
-                        const float (*p1_ptr)[64] = nullptr;
-                        if (emp >= 20) {
-                            for (int i = 0; i < 64; ++i) for (int j = 0; j < 64; ++j) ply1_vals[i][j] = -2.0f;
-                            int ord[36]; std::iota(ord, ord + nc, 0);
-                            std::sort(ord, ord + nc, [&](int a, int b) { return root_cvals[a] < root_cvals[b]; });
-                            int ng = 0; int g_psq[128], g_rsq[128];
-                            const int max_g = std::min(eng.max_B, 128);
-                            for (int oi = 0; oi < nc && ng < max_g; ++oi) {
-                                const int k = ord[oi];
-                                uint64_t rleg = ExactEndgameSolver::LegalMovesSimd(c_my[k], c_opp[k]);
-                                while (rleg && ng < max_g) {
-                                    const int rsq = __builtin_ctzll(rleg); rleg &= rleg - 1;
-                                    const uint64_t rfl = ExactEndgameSolver::FlipsSimd(c_my[k], c_opp[k], rsq);
-                                    bm[ng] = c_opp[k] & ~rfl; bo[ng] = c_my[k] | (1ULL << rsq) | rfl;
-                                    g_psq[ng] = c_sq[k]; g_rsq[ng] = rsq; ++ng;
+                    }
+                } else if (cmd == "genmove") {
+                    std::string col;
+                    bool blk = true;
+                    if (!(iss >> col)) {
+                        gtp_err("syntax error: genmove <color>");
+                    } else if (!ParseColorToken(col, blk)) {
+                        gtp_err("invalid color");
+                    } else if (blk != s.black_to_move) {
+                        gtp_err(std::string("illegal move: not ") + (blk ? "black" : "white") + "'s turn");
+                    } else {
+                        const uint64_t leg = s.LegalMask();
+                        if (!leg) {
+                            if (!s.IsTerminal()) { s = s.Apply(-1); time_bank_ms = 0.0; }
+                            gtp_ok("pass");
+                        } else if (__builtin_popcountll(leg) == 1) {
+                            const int mv = __builtin_ctzll(leg);
+                            s = s.Apply(mv);
+                            gtp_ok(SquareToCoord(mv));
+                        } else {
+                            const int emp = s.EmptyCount();
+                            const double move_budget_ms = budget_for_emp(emp);
+                            int mv = -1, known_mv = -1;
+                            bool solved = false;
+                            double wdl_spent_ms = 0.0, exact_spent_ms = 0.0;
+                            auto elapsed_from = [](std::chrono::steady_clock::time_point t0) {
+                                return 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                            };
+                            if (solver && emp <= solver_empties) {
+                                const auto t_exact_branch = std::chrono::steady_clock::now();
+                                const float* prio = nullptr;
+                                const float* cvals = nullptr;
+                                if (emp >= 15) {
+                                    uint64_t* bm = eng.BatchMyPtr(); uint64_t* bo = eng.BatchOppPtr();
+                                    bm[0] = s.my; bo[0] = s.opp;
+                                    int nc = 0; uint64_t r = leg;
+                                    while (r) {
+                                        const int sq = __builtin_ctzll(r); r &= r - 1;
+                                        const uint64_t fl = ExactEndgameSolver::FlipsSimd(s.my, s.opp, sq);
+                                        bm[1 + nc] = s.opp & ~fl;
+                                        bo[1 + nc] = s.my | (1ULL << sq) | fl;
+                                        ++nc;
+                                    }
+                                    eng.EvalBatchFast(1 + nc);
+                                    prio = eng.LogitsPtr(); cvals = eng.ValPtr() + 1;
+                                    int prior_mv = -1; float prior_best = -1e30f;
+                                    for (int sq = 0; sq < 64; ++sq) {
+                                        if ((leg & (1ULL << sq)) && prio[sq] > prior_best) {
+                                            prior_best = prio[sq]; prior_mv = sq;
+                                        }
+                                    }
+                                    if (prior_mv >= 0) known_mv = prior_mv;
+                                }
+                                const double pre_ms = elapsed_from(t_exact_branch);
+                                const double exact_budget_ms = std::max(0.0, move_budget_ms - pre_ms);
+                                bool timed_out = true;
+                                int sc = 0;
+                                int smv = -1;
+                                if (exact_budget_ms > 0.0) {
+                                    smv = solver->SolveBestMove(s, sc, prio, cvals, exact_budget_ms, &timed_out);
+                                }
+                                exact_spent_ms = elapsed_from(t_exact_branch);
+                                if (smv >= 0 && smv < 64 && (leg & (1ULL << smv))) {
+                                    known_mv = smv;
+                                    if (!timed_out) { mv = smv; solved = true; }
                                 }
                             }
-                            if (ng > 0) {
-                                eng.EvalBatchFast(ng);
-                                const float* vp2 = eng.ValPtr();
-                                for (int g = 0; g < ng; ++g) ply1_vals[g_psq[g]][g_rsq[g]] = vp2[g];
-                                p1_ptr = ply1_vals;
+                            if (!solved && solver && (emp <= wdl_empties || emp <= mpc_empties) &&
+                                (move_budget_ms - exact_spent_ms) > 0.0) {
+                                const auto t_wdl_branch = std::chrono::steady_clock::now();
+                                const double budget_before_wdl = move_budget_ms - exact_spent_ms;
+                                const float use_z = (emp <= wdl_empties) ? 0.0f : mpc_z;
+                                uint64_t* bm = eng.BatchMyPtr(); uint64_t* bo = eng.BatchOppPtr();
+                                bm[0] = s.my; bo[0] = s.opp;
+                                int nc = 0; int c_sq[36]; uint64_t c_my[36], c_opp[36]; uint64_t r = leg;
+                                while (r) {
+                                    const int sq = __builtin_ctzll(r); r &= r - 1;
+                                    const uint64_t fl = ExactEndgameSolver::FlipsSimd(s.my, s.opp, sq);
+                                    c_sq[nc] = sq; c_my[nc] = s.opp & ~fl; c_opp[nc] = s.my | (1ULL << sq) | fl;
+                                    bm[1 + nc] = c_my[nc]; bo[1 + nc] = c_opp[nc];
+                                    ++nc;
+                                }
+                                eng.EvalBatchFast(1 + nc);
+                                float root_lgs[65], root_cvals[36];
+                                std::memcpy(root_lgs, eng.LogitsPtr(), sizeof(root_lgs));
+                                const float* vp = eng.ValPtr();
+                                for (int k = 0; k < nc; ++k) root_cvals[k] = vp[1 + k];
+                                if (known_mv < 0) {
+                                    int prior_mv = -1; float prior_best = -1e30f;
+                                    for (int sq = 0; sq < 64; ++sq) {
+                                        if ((leg & (1ULL << sq)) && root_lgs[sq] > prior_best) {
+                                            prior_best = root_lgs[sq]; prior_mv = sq;
+                                        }
+                                    }
+                                    if (prior_mv >= 0) known_mv = prior_mv;
+                                }
+                                float ply1_vals[64][64];
+                                const float (*p1_ptr)[64] = nullptr;
+                                if (emp >= 20) {
+                                    for (int i = 0; i < 64; ++i) for (int j = 0; j < 64; ++j) ply1_vals[i][j] = -2.0f;
+                                    int ord[36]; std::iota(ord, ord + nc, 0);
+                                    std::sort(ord, ord + nc, [&](int a, int b) { return root_cvals[a] < root_cvals[b]; });
+                                    int ng = 0; int g_psq[128], g_rsq[128];
+                                    constexpr int kMaxGrandchildBatch = 128; // forward capacity is kMaxBatch=256
+                                    for (int oi = 0; oi < nc && ng < kMaxGrandchildBatch; ++oi) {
+                                        const int k = ord[oi];
+                                        uint64_t rleg = ExactEndgameSolver::LegalMovesSimd(c_my[k], c_opp[k]);
+                                        while (rleg && ng < kMaxGrandchildBatch) {
+                                            const int rsq = __builtin_ctzll(rleg); rleg &= rleg - 1;
+                                            const uint64_t rfl = ExactEndgameSolver::FlipsSimd(c_my[k], c_opp[k], rsq);
+                                            bm[ng] = c_opp[k] & ~rfl; bo[ng] = c_my[k] | (1ULL << rsq) | rfl;
+                                            g_psq[ng] = c_sq[k]; g_rsq[ng] = rsq; ++ng;
+                                        }
+                                    }
+                                    if (ng > 0) {
+                                        eng.EvalBatchFast(ng);
+                                        const float* vp2 = eng.ValPtr();
+                                        for (int g = 0; g < ng; ++g) ply1_vals[g_psq[g]][g_rsq[g]] = vp2[g];
+                                        p1_ptr = ply1_vals;
+                                    }
+                                }
+                                const double pre_ms = elapsed_from(t_wdl_branch);
+                                const double remaining = budget_before_wdl - pre_ms;
+                                if (remaining > 0.0) {
+                                    double wdl_cap_ms = (wdl_cap_frac > 0.0)
+                                        ? ((mid_ms > 0.0) ? (wdl_cap_frac * mid_ms) : (wdl_cap_frac * time_ms))
+                                        : ((mid_ms > 0.0)
+                                            ? ((emp >= 24) ? std::min(65.0, 0.70 * mid_ms)
+                                              : (emp == 23) ? std::min(75.0, 0.85 * mid_ms)
+                                                            : std::min(90.0, 1.15 * mid_ms))
+                                            : time_ms);
+                                    if (!(std::isfinite(wdl_cap_ms) && wdl_cap_ms > 0.0)) wdl_cap_ms = remaining;
+                                    wdl_cap_ms = std::min(wdl_cap_ms, remaining);
+                                    bool wdl_timed_out = false;
+                                    int wdl = 0;
+                                    int wmv = solver->SolveWdlBestMove(s, wdl, root_lgs, wdl_cap_ms,
+                                                                       root_cvals, p1_ptr, use_z, &wdl_timed_out);
+                                    if (!wdl_timed_out && wdl >= 0 && wmv >= 0 && wmv < 64 && (leg & (1ULL << wmv))) {
+                                        mv = wmv; known_mv = wmv; solved = true;
+                                    } else if (wmv >= 0 && wmv < 64 && (leg & (1ULL << wmv)) && known_mv < 0) {
+                                        known_mv = wmv;
+                                    }
+                                }
+                                wdl_spent_ms = elapsed_from(t_wdl_branch);
                             }
+                            if (!solved) {
+                                const double solver_spent_ms = exact_spent_ms + wdl_spent_ms;
+                                const double mv_ms = std::max(0.0, move_budget_ms - solver_spent_ms);
+                                if (max_sims <= 0 && mv_ms <= 0.0) {
+                                    mv = (known_mv >= 0 && known_mv < 64 && (leg & (1ULL << known_mv)))
+                                             ? known_mv : __builtin_ctzll(leg);
+                                } else {
+                                    const double ref_ms = std::max(mv_ms, 1.0);
+                                    const double min_mv = std::max(0.5, std::min(ref_ms, std::max(7.0, 0.34 * ref_ms)));
+                                    const double max_mv = (emp >= 46) ? (1.40 * ref_ms) : (2.10 * ref_ms);
+                                    mv = eng.Search(s, max_sims, max_sims > 0 ? 0.0 : mv_ms, reuse_tree, use_lcb,
+                                                    smart_time, min_mv, max_mv, &time_bank_ms).best_move;
+                                }
+                            }
+                            if (mv < 0 || mv >= 64 || !(leg & (1ULL << mv)))
+                                mv = (known_mv >= 0 && known_mv < 64 && (leg & (1ULL << known_mv)))
+                                         ? known_mv : __builtin_ctzll(leg);
+                            s = s.Apply(mv);
+                            gtp_ok(SquareToCoord(mv));
                         }
-                        int wdl = 0;
-                        const double wdl_cap_ms = (wdl_cap_frac > 0.0)
-                            ? ((mid_ms > 0.0) ? (wdl_cap_frac * mid_ms) : (wdl_cap_frac * time_ms))
-                            : ((mid_ms > 0.0)
-                                ? ((emp >= 24) ? std::min(65.0, 0.70 * mid_ms)
-                                  : (emp == 23) ? std::min(75.0, 0.85 * mid_ms)
-                                                : std::min(90.0, 1.15 * mid_ms))
-                                : time_ms);
-                        const auto tw0 = std::chrono::steady_clock::now();
-                        int wmv = solver->SolveWdlBestMove(s, wdl, root_lgs, wdl_cap_ms, root_cvals, p1_ptr, use_z);
-                        wdl_spent_ms = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
-                        if (wdl >= 0) { mv = wmv; solved = true; }
                     }
-                    if (!solved) {
-                        double mv_ms = budget_for_emp(emp);
-                        if (wdl_cap_frac > 0.0 && wdl_spent_ms > 0.0) {
-                            mv_ms = std::max(std::max(10.0, 0.25 * mv_ms), mv_ms - wdl_spent_ms);
-                        }
-                        const double min_mv = std::max(7.0, 0.34 * mv_ms);
-                        const double max_mv = (emp >= 46) ? (1.40 * mv_ms) : (2.10 * mv_ms);
-                        mv = eng.Search(s, max_sims, max_sims > 0 ? 0.0 : mv_ms, reuse_tree, use_lcb,
-                                        smart_time, min_mv, max_mv, &time_bank_ms).best_move;
-                    }
-                    s = s.Apply(mv);
-                    std::printf("= %c%d\n\n", char('a' + (mv & 7)), 1 + (mv >> 3)); std::fflush(stdout);
+                } else if (cmd == "quit") {
+                    gtp_ok("");
+                    quit = true;
+                } else {
+                    gtp_err("unknown command: " + cmd);
                 }
-            } else if (cmd == "quit") { std::printf("= \n\n"); std::fflush(stdout); return 0; }
-            else { std::printf("= \n\n"); std::fflush(stdout); }
+            } catch (const std::exception& e) {
+                std::printf("? error: %s\n\n", e.what());
+                std::fflush(stdout);
+            } catch (...) {
+                std::printf("? error: unknown failure\n\n");
+                std::fflush(stdout);
+            }
         }
         return 0;
     }
 
     PrintUsage();
     return 1;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return RunCli(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Error: %s\n", e.what());
+        return 1;
+    } catch (...) {
+        std::fprintf(stderr, "Error: unknown fatal failure\n");
+        return 1;
+    }
 }

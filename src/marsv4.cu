@@ -1,23 +1,22 @@
 // =============================================================================
-// mars_gpu_mcts.cu: Ultra-Performant 100% GPU-Resident MCTS + Inline-PTX
-//   Ada Lovelace (sm_89) FP16 Tensor-Core Mars Inference Engine
+// Mars v4 CUDA inference + MCTS + alpha-beta/endgame engine.
 //
-// Architecture Highlights:
-//   1. Inline-PTX FP16 Tensor-Core Reaction MLP (mma.sync.aligned.m16n8k16):
-//      100% register-to-register 4-layer MLP (72 -> 16 -> 56 -> 16 -> 72) with
-//      ZERO activation SMEM round-trips, ZERO cuBLAS calls, fused PTX SiLU
-//      (ex2.approx.ftz + rcp.approx.ftz) + fused Native S^2 Mix-LLG!
-//   2. Pre-Folded FP16 Attention Kernel (ex2.approx.ftz + half2 E_full_log2):
-//      Pre-bakes log2(e)*beta*M_qk, log2(e)*E_full (FP16 L2-resident),
-//      log2(e)*w_gauge, v_scale*R(r_V), Rmat_vc, Rmat, W_pself, W_pqout, W_pfg!
-//   3. 100% GPU-Resident Zero-PCIe-Roundtrip MCTS:
-//      - Pre-allocated VRAM node arena + lock-free GPU eval cache
-//      - Warp-parallel PUCT selection (1 warp scores all 36 moves in parallel;
-//        selects B=32..64 leaves in ~10 us with exact virtual loss & ZERO races!)
-//      - CUDA Graph batched execution (16+ batches per single graph launch,
-//        ZERO host-device sync inside search, 4-byte best_move readback!)
-//      - Optional tree reuse across moves + optional multi-core AVX2 bitboard
-//        exact endgame solver (--solver-empties N; 0 = 100% pure MCTS!)
+// Implementation notes (kept in sync with the code rather than older docs):
+//   - MarsGpuWeights loads LOMG v11 FP32 checkpoints and pre-folds them into
+//     FP16 GPU weights. There is no INT8/Q1.15 GPU weight or runtime path in
+//     this file; Q1.15/INT8 parity is a CPU FP64 simulation only.
+//   - The Reaction MLP uses inline-PTX mma.sync.m16n8k16. Attention uses
+//     scalar half2 PTX (ptx_hfma2) by default (MARS_ATTN_TC defaults to 0);
+//     the mma.sync attention kernels are opt-in via -DMARS_ATTN_TC=1/2.
+//   - Forward kernel families: L0 embed, AxS0 (single/both variants),
+//     Attention, Reaction, V-cycle, and fused Macro+Readout.
+//   - MCTS state (nodes/edges/cache) is GPU-resident, but Search is NOT
+//     zero-host-sync: it copies done_flag (+ optional root snap) back and
+//     synchronizes the stream after every graph launch, then reads back
+//     best_move/PV/stats. The eval cache is write-locked (not lock-free);
+//     read-side safety relies on single-stream graph serialization.
+//   - graph_steps defaults to 8 and is configurable; it is not "16+" fixed.
+//   - The GPU engine owns and frees its CUDA buffers/streams in destructors.
 // =============================================================================
 #include "othello8.h"
 #include "marsv4_cpu_ref.h"
@@ -33,6 +32,8 @@ int marsv4_train_main(int argc, char** argv);
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -110,7 +111,11 @@ constexpr int   kMaxMoves   = 36;  // Max legal moves in 8x8 Othello is proven 3
 #define MARS_ATTN_BPG 1
 #endif
 #ifndef MARS_ATTN_MINBLK
-#define MARS_ATTN_MINBLK 16
+// Conservative occupancy hint: sm_89 supports at most 1536 threads/SM.
+// 128-thread TC attention kernels with minBlocks=8 request <=1024 threads/SM
+// (the previous 16 requested 2048 threads/SM and could fail launch/resource
+// planning under -DMARS_ATTN_TC=1/2).
+#define MARS_ATTN_MINBLK 8
 #endif
 #ifndef MARS_REACT_F16
 #define MARS_REACT_F16 0
@@ -566,6 +571,14 @@ struct MarsOffV4 {
 
 // All pre-folded GPU weights live in one compact device struct (L2-resident!)
 struct MarsGpuWeights {
+    std::vector<void*> owned_ptrs;
+    MarsGpuWeights() = default;
+    MarsGpuWeights(const MarsGpuWeights&) = delete;
+    MarsGpuWeights& operator=(const MarsGpuWeights&) = delete;
+    ~MarsGpuWeights() {
+        for (void* p : owned_ptrs) if (p) cudaFree(p);
+        owned_ptrs.clear();
+    }
     int spec_id = 1;
     std::string spec_name;
     int K1 = 3, K2 = 6, Km = 3;
@@ -628,16 +641,32 @@ struct MarsGpuWeights {
         m[6] = scale * td*(vx*vz - vy);             m[7] = scale * td*(vy*vz + vx);             m[8] = scale * (1.0f - td*(vx*vx + vy*vy));
     }
 
+    static bool IsFiniteElem(float v) { return std::isfinite(v); }
+    static bool IsFiniteElem(__half v) { return std::isfinite(__half2float(v)); }
     template <typename T>
-    static T* Upload(const std::vector<T>& v) {
+    T* Upload(const std::vector<T>& v) {
+        if (v.empty()) return nullptr;
+        for (const auto& x : v) {
+            if (!IsFiniteElem(x))
+                throw std::runtime_error("Non-finite pre-folded GPU weight");
+        }
         T* p = nullptr;
         CUDA_CHECK(cudaMalloc(&p, v.size() * sizeof(T)));
+        owned_ptrs.push_back(static_cast<void*>(p));
         CUDA_CHECK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
         return p;
     }
-    static float* UploadSlice(const std::vector<float>& P, int off, int sz) {
+    float* UploadSlice(const std::vector<float>& P, int off, int sz) {
+        if (sz <= 0) return nullptr;
+        if (off < 0 || size_t(off) + size_t(sz) > P.size())
+            throw std::runtime_error("Checkpoint slice out of range");
+        for (int i = 0; i < sz; ++i) {
+            if (!std::isfinite(P[size_t(off + i)]))
+                throw std::runtime_error("Non-finite checkpoint slice value");
+        }
         float* p = nullptr;
         CUDA_CHECK(cudaMalloc(&p, size_t(sz) * 4));
+        owned_ptrs.push_back(static_cast<void*>(p));
         CUDA_CHECK(cudaMemcpy(p, P.data() + off, size_t(sz) * 4, cudaMemcpyHostToDevice));
         return p;
     }
@@ -645,12 +674,22 @@ struct MarsGpuWeights {
     void LoadFromCkpt(const std::string& path) {
         std::ifstream f(path, std::ios::binary);
         if (!f) throw std::runtime_error("Cannot open MarsV4 checkpoint: " + path);
+        f.seekg(0, std::ios::end);
+        const std::streamoff file_size = f.tellg();
+        if (!f || file_size < 16)
+            throw std::runtime_error("Malformed/truncated MarsV4 checkpoint: " + path);
+        f.seekg(0, std::ios::beg);
         uint32_t hdr[4]{};
         f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        if (!f || f.gcount() != std::streamsize(sizeof(hdr)))
+            throw std::runtime_error("Truncated MarsV4 checkpoint header: " + path);
         if (hdr[0] != 0x474D4F4Cu || (hdr[3] & 0xFFu) != 11u)
             throw std::runtime_error("Expected LOMG v11 (Mars v4 H1/H2/H3) checkpoint: " + path);
         MarsOffV4 o = MarsOffV4::Build(int(hdr[1]));
         if (int(hdr[2]) != o.total_params) throw std::runtime_error("Param count mismatch in " + path);
+        const uint64_t expected_size = 16ull + uint64_t(o.total_params) * 4ull;
+        if (uint64_t(file_size) != expected_size)
+            throw std::runtime_error("MarsV4 checkpoint size mismatch/trailing data: " + path);
         spec_id      = o.spec_id;
         spec_name    = o.name;
         d_hid        = o.d_hid;
@@ -662,11 +701,22 @@ struct MarsGpuWeights {
         pol_hid      = o.pol_hid;
         R_pb         = o.R_pb;
         val_feat     = o.val_feat;
-        K1 = ((hdr[3] >> 8) & 0xFFu)  ? int((hdr[3] >> 8) & 0xFFu)  : o.K1;
-        K2 = ((hdr[3] >> 16) & 0xFFu) ? int((hdr[3] >> 16) & 0xFFu) : o.K2;
-        Km = ((hdr[3] >> 24) & 0xFFu) ? int((hdr[3] >> 24) & 0xFFu) : o.Km;
+        K1 = int((hdr[3] >> 8) & 0xFFu);
+        K2 = int((hdr[3] >> 16) & 0xFFu);
+        Km = int((hdr[3] >> 24) & 0xFFu);
+        constexpr int kGpuMaxK  = 16;
+        constexpr int kGpuMaxKm = 8;
+        if (K1 < 1 || K2 < 1 || Km < 1 || K1 > kGpuMaxK || K2 > kGpuMaxK || Km > kGpuMaxKm)
+            throw std::runtime_error("Checkpoint K/Km out of supported bounds: " + path);
         std::vector<float> P(size_t(o.total_params));
         f.read(reinterpret_cast<char*>(P.data()), std::streamsize(P.size() * 4));
+        if (!f || f.gcount() != std::streamsize(P.size() * 4) ||
+            f.peek() != std::char_traits<char>::eof())
+            throw std::runtime_error("Truncated MarsV4 checkpoint payload: " + path);
+        for (float v : P) {
+            if (!std::isfinite(v))
+                throw std::runtime_error("Non-finite MarsV4 checkpoint parameter: " + path);
+        }
 
         auto sigf = [](float x) { return 1.0f / (1.0f + std::exp(-x)); };
         auto spf  = [](float x) { return (x > 20.0f) ? x : std::log1p(std::exp(x)); };
@@ -2942,7 +2992,11 @@ __global__ void k_mars_v4_macro_readout_fused_ptx(
 }
 
 // =============================================================================
-// 100% GPU-Resident Zero-Roundtrip Lock-Free Multi-Warp MCTS (All 128 SMs!)
+// GPU-resident multi-warp MCTS tree (selection/expansion kernels).
+// GPU-side tree state avoids PCIe traffic during kernels, but host-side
+// Search still synchronizes once per graph launch to read done_flag.
+// Eval-cache reads are only safe because graph steps run serially on one
+// stream; writes are protected by cache_lock (not a tear-free lock-free cache).
 // =============================================================================
 constexpr int kMaxNodes   = 4194304;
 constexpr int kMaxTrees   = 4;
@@ -3016,9 +3070,23 @@ struct GpuMctsTree {
 
     GpuEvalCacheEntry* cache = nullptr;
     uint32_t* cache_lock     = nullptr;
+    std::vector<void*> owned;
+
+    GpuMctsTree() = default;
+    GpuMctsTree(const GpuMctsTree&) = delete;
+    GpuMctsTree& operator=(const GpuMctsTree&) = delete;
+    ~GpuMctsTree() { Free(); }
+    void Free() {
+        for (void* p : owned) if (p) cudaFree(p);
+        owned.clear();
+    }
 
     void Alloc() {
-        auto am = [](auto*& p, size_t n) { CUDA_CHECK(cudaMalloc(&p, n * sizeof(*p))); };
+        auto am = [&](auto*& p, size_t n) {
+            if (n == 0) { p = nullptr; return; }
+            CUDA_CHECK(cudaMalloc(&p, n * sizeof(*p)));
+            owned.push_back(static_cast<void*>(p));
+        };
         am(my, kMaxNodes); am(opp, kMaxNodes); am(num_moves, kMaxNodes); am(is_term, kMaxNodes); am(node_state, kMaxNodes);
         am(moves, size_t(kMaxNodes) * kMaxMoves); am(child, size_t(kMaxNodes) * kMaxMoves);
         am(edges, size_t(kMaxNodes) * kMaxMoves);
@@ -3033,6 +3101,18 @@ struct GpuMctsTree {
         am(best_move, 1); am(root_q, 1); am(pv_moves, 8); am(pv_len, 1); am(snap, 1);
         am(cache, kCacheSize);
         am(cache_lock, kCacheSize);
+        // Initialize control/tree-root state so the first --reuse-tree search
+        // never reads uninitialized VRAM (node_cnt/root_id are read before
+        // k_mcts_reset_root decides whether reuse is possible).
+        auto zm = [](auto* p, size_t n) { if (p && n) CUDA_CHECK(cudaMemset(p, 0, n * sizeof(*p))); };
+        zm(node_cnt, kMaxTrees); zm(root_id, kMaxTrees); zm(total_sims, 1); zm(cache_hits, 1);
+        zm(batch_n, 1); zm(batch_cnt, 1); zm(batch_sum, 1); zm(done_flag, 1);
+        zm(sel_tries, 1); zm(root_only, 1); zm(root_plan_n, 1); zm(root_plan, kMaxBatch);
+        zm(t_start_ns, 1); zm(budget_ns, 1); zm(max_sims_d, 1);
+        zm(leaf_node, kMaxBatch); zm(path_len, kMaxBatch);
+        zm(path_node, size_t(kMaxBatch) * kMaxDepth); zm(path_edge, size_t(kMaxBatch) * kMaxDepth);
+        zm(batch_my, kMaxBatch); zm(batch_opp, kMaxBatch);
+        zm(best_move, 1); zm(root_q, 1); zm(pv_moves, 8); zm(pv_len, 1); zm(snap, 1);
         CUDA_CHECK(cudaMemset(cache, 0, size_t(kCacheSize) * sizeof(GpuEvalCacheEntry)));
         CUDA_CHECK(cudaMemset(cache_lock, 0, size_t(kCacheSize) * sizeof(uint32_t)));
     }
@@ -3105,8 +3185,8 @@ __device__ __forceinline__ void d_expand_from_logits_warp(GpuMctsTree t, int nid
         return;
     }
     float v0 = -1e30f, v1 = -1e30f;
-    if (lane < nm)      v0 = lg[ptx_ldcg_u8(&t.moves[base + lane])];
-    if (lane + 32 < nm) v1 = lg[ptx_ldcg_u8(&t.moves[base + lane + 32])];
+    if (lane < nm)      v0 = ptx_ldcg_f32(&lg[ptx_ldcg_u8(&t.moves[base + lane])]);
+    if (lane + 32 < nm) v1 = ptx_ldcg_f32(&lg[ptx_ldcg_u8(&t.moves[base + lane + 32])]);
     float mx = fmaxf(v0, v1);
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
@@ -3147,8 +3227,9 @@ __global__ void k_mcts_reset_root(GpuMctsTree t, uint64_t my, uint64_t opp,
         }
 
         bool reused = false;
-        const int used = t.node_cnt[tr] - base_n;
-        if (reuse_if_match && used > 0 && used < (stride * 7) / 8) {
+        const int ncnt = t.node_cnt[tr];
+        const int used = ncnt - base_n;
+        if (reuse_if_match && ncnt > base_n && ncnt <= lim_n && used > 0 && used < (stride * 7) / 8) {
             const int r = t.root_id[tr];
             if (r >= base_n && r < lim_n) {
                 if (t.my[r] == my && t.opp[r] == opp) reused = true;
@@ -3194,8 +3275,12 @@ __global__ void k_mcts_prep_batch(GpuMctsTree t) {
     const int ms = *t.max_sims_d;
     if (ms > 0 && *t.total_sims >= ms) { *t.done_flag = 1; return; }
     const int stride = kMaxNodes / t.num_trees;
+    // Reserve the worst-case node growth of a batch (one allocation per
+    // selected leaf per depth in the conservative bound) plus slack; the old
+    // kMaxBatch+16 margin was smaller than worst-case in-batch growth.
+    const int guard = kMaxBatch * kMaxDepth + 16;
     for (int tr = 0; tr < t.num_trees; ++tr) {
-        if (t.node_cnt[tr] >= (tr + 1) * stride - kMaxBatch - 16) { *t.done_flag = 1; return; }
+        if (t.node_cnt[tr] >= (tr + 1) * stride - guard) { *t.done_flag = 1; return; }
     }
 }
 
@@ -3204,7 +3289,7 @@ __global__ void k_mcts_prep_batch(GpuMctsTree t) {
 // Spreads ONE unified deep tree's PUCT traversal + SWAR legal/flips across 8-16 SMs!
 // ZERO tree splitting, 100% L2-coherent (ld.global.cg + __threadfence() + global atomics)!
 // =============================================================================
-__global__ void k_mcts_select_single_multism(GpuMctsTree t, int B_target, float c_puct, float vl_weight, float fpu_red, float inv_pol_temp) {
+__global__ void __launch_bounds__(512, 1) k_mcts_select_single_multism(GpuMctsTree t, int B_target, float c_puct, float vl_weight, float fpu_red, float inv_pol_temp) {
     const int wid  = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     if (*t.done_flag) return;
@@ -3222,8 +3307,13 @@ __global__ void k_mcts_select_single_multism(GpuMctsTree t, int B_target, float 
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             if (atomicCAS(&t.node_state[root], 0, 1) == 0) {
                 const int slot = atomicAdd(t.batch_n, 1);
-                t.leaf_node[slot] = root; t.path_len[slot] = 0;
-                t.batch_my[slot] = t.my[root]; t.batch_opp[slot] = t.opp[root];
+                if (slot >= 0 && slot < min(B_target, kMaxBatch)) {
+                    t.leaf_node[slot] = root; t.path_len[slot] = 0;
+                    t.batch_my[slot] = t.my[root]; t.batch_opp[slot] = t.opp[root];
+                } else {
+                    atomicAdd(t.batch_n, -1);
+                    atomicExch(&t.node_state[root], 0);
+                }
             }
         }
         return;
@@ -3442,7 +3532,7 @@ __global__ void k_mcts_select_single_multism(GpuMctsTree t, int B_target, float 
 // MULTI-TREE ROOT-PARALLEL COHERENT PUCT SELECTION (<<<T, sel_warps*32>>>, T=1..4 SMs!)
 // Each tree tr runs on its own SM with lower VL (B/T) + shared 1M GPU eval cache!
 // =============================================================================
-__global__ void k_mcts_select_parallel(GpuMctsTree t, int B_target, float c_puct, float vl_weight, float fpu_red, float inv_pol_temp) {
+__global__ void __launch_bounds__(1024, 1) k_mcts_select_parallel(GpuMctsTree t, int B_target, float c_puct, float vl_weight, float fpu_red, float inv_pol_temp) {
     const int tr = blockIdx.x;
     if (tr >= t.num_trees) return;
     const int wid  = threadIdx.x >> 5;
@@ -3472,17 +3562,24 @@ __global__ void k_mcts_select_parallel(GpuMctsTree t, int B_target, float c_puct
     __shared__ int     s_pn[32][kMaxDepth];
     __shared__ uint8_t s_pe[32][kMaxDepth];
     if (threadIdx.x == 0) {
-        s_root_unexp = (t.node_state[root] == 0 && t.is_term[root] == 0) ? 1 : 0;
+        s_root_unexp = (ptx_ldcg_i32(&t.node_state[root]) == 0 && ptx_ldcg_u8(&t.is_term[root]) == 0) ? 1 : 0;
         s_tries = 0;
         s_tree_bn = 0;
     }
     __syncthreads();
     if (s_root_unexp) {
         if (threadIdx.x == 0) {
-            t.node_state[root] = 1;
-            const int slot = atomicAdd(t.batch_n, 1);
-            t.leaf_node[slot] = root; t.path_len[slot] = 0;
-            t.batch_my[slot] = t.my[root]; t.batch_opp[slot] = t.opp[root];
+            if (atomicCAS(&t.node_state[root], 0, 1) == 0) {
+                const int slot = atomicAdd(t.batch_n, 1);
+                if (slot >= 0 && slot < min(B_target, kMaxBatch)) {
+                    t.leaf_node[slot] = root; t.path_len[slot] = 0;
+                    t.batch_my[slot] = ptx_ldcg_u64(&t.my[root]);
+                    t.batch_opp[slot] = ptx_ldcg_u64(&t.opp[root]);
+                } else {
+                    atomicAdd(t.batch_n, -1);
+                    atomicExch(&t.node_state[root], 0);
+                }
+            }
         }
         return;
     }
@@ -3607,7 +3704,9 @@ __global__ void k_mcts_select_parallel(GpuMctsTree t, int B_target, float c_puct
                 no_bb = __shfl_sync(0xffffffffu, no_bb, 0);
                 d_init_node_warp(t, nxt, nm_bb, no_bb, lane);
                 if (lane == 0) {
-                    __threadfence_block();
+                    // Child/node init is visible across SMs; use global fence
+                    // just like the single-tree selector.
+                    __threadfence();
                     atomicExch(&t.child[base + chosen], nxt);
                 }
                 __syncwarp();
@@ -3646,9 +3745,9 @@ __global__ void k_mcts_select_parallel(GpuMctsTree t, int B_target, float c_puct
                 if (prev == 0) {
                     const uint64_t lm = ptx_ldcg_u64(&t.my[cur]), lo = ptx_ldcg_u64(&t.opp[cur]);
                     const uint32_t h  = d_hash_board(lm, lo);
-                    if (t.cache[h].my == lm && t.cache[h].opp == lo && (lm | lo) != 0ULL) {
+                    if (ptx_ldcg_u64(&t.cache[h].my) == lm && ptx_ldcg_u64(&t.cache[h].opp) == lo && (lm | lo) != 0ULL) {
                         cache_hit_h = int(h);
-                        cache_val   = t.cache[h].val;
+                        cache_val   = ptx_ldcg_f32(&t.cache[h].val);
                     } else {
                         const int local_s = atomicAdd(&s_tree_bn, 1);
                         if (local_s < eff_B) {
@@ -3861,7 +3960,7 @@ __global__ void k_mcts_pick_best(GpuMctsTree t, int use_lcb) {
 }
 
 // =============================================================================
-// High-Performance RTX 4090 GPU-MCTS Searcher (CUDA Graphs + Zero Roundtrips!)
+// GPU-MCTS Searcher (CUDA Graph batches + explicit host-side sync/readback)
 // =============================================================================
 class MarsGpuMctsEngine {
 public:
@@ -3871,7 +3970,7 @@ public:
     int num_trees = 1;
     int sel_sms = 128;
     int sel_wpb = 0;
-    int graph_steps = 16;  // 16 complete select->eval->backprop cycles per single CUDA Graph launch!
+    int graph_steps = 8;  // configurable select->eval->backprop cycles per graph launch (>=1)
     float c_puct = 1.25f;
     float vl_weight = 1.0f;
     float fpu_red = 0.15f;
@@ -3886,10 +3985,14 @@ public:
     cudaGraphExec_t  fwd_exec  = nullptr;
     int              graph_max_sims = 0;
 
-    // Pinned host buffers for zero-overhead batched GPU-AZ self-play evals!
+    // Pinned host buffers for batched GPU-AZ self-play evals and small seeding calls.
+    // Both host and device capacities are clamped to kMaxBatch in this engine.
     uint64_t *h_fb_my = nullptr, *h_fb_opp = nullptr;
     int32_t  *h_fb_n  = nullptr;
     float    *h_fb_logits = nullptr, *h_fb_val = nullptr;
+
+    std::vector<void*> owned_dev;
+    std::vector<void*> owned_host;
 
     // Device inference scratch buffers (Head-Major uint2 [B, 24, 64] FP16 states + 4B packed gcode!)
     float    *d_ded_feat = nullptr, *d_phi = nullptr;
@@ -3905,58 +4008,92 @@ public:
     float   *h_root_q  = nullptr;
     GpuRootSnap *h_snap = nullptr;
 
+    static int ClampBatch(int b) { return std::clamp(b, 1, kMaxBatch); }
+    static int ClampTrees(int t, int b) { return std::clamp(t, 1, std::max(1, std::min(kMaxTrees, ClampBatch(b)))); }
+
     MarsGpuMctsEngine(const std::string& ckpt_path, int batch_size = 64, int g_steps = 8,
                       float cpuct = 1.25f, float vlw = 1.0f, float fpu_r = 0.15f, float pol_t = 1.0f,
                       float m_blend = 0.0f, float m_scale = 8.5f, int n_trees = 1, int n_sel_sms = 128, int n_sel_wpb = 0)
-        : max_B(batch_size), num_trees(std::clamp(n_trees, 1, kMaxTrees)), sel_sms(std::clamp(n_sel_sms, 1, 128)),
-          sel_wpb(n_sel_wpb), graph_steps(g_steps), c_puct(cpuct),
-          vl_weight(vlw), fpu_red(fpu_r), inv_pol_temp(1.0f / std::max(0.1f, pol_t)),
-          mar_blend(m_blend), mar_scale(m_scale) {
+        : max_B(ClampBatch(batch_size)),
+          num_trees(ClampTrees(n_trees, batch_size)),
+          sel_sms(std::clamp(n_sel_sms, 1, 128)),
+          sel_wpb(std::clamp(n_sel_wpb, 0, 16)),
+          graph_steps(std::clamp(g_steps, 1, 1024)),
+          c_puct(std::isfinite(cpuct) && cpuct >= 0.0f ? cpuct : 1.25f),
+          vl_weight(std::isfinite(vlw) && vlw >= 0.0f ? vlw : 1.0f),
+          fpu_red(std::isfinite(fpu_r) ? fpu_r : 0.15f),
+          inv_pol_temp(1.0f / std::max(0.1f, std::isfinite(pol_t) ? pol_t : 1.0f)),
+          mar_blend(std::isfinite(m_blend) ? std::clamp(m_blend, 0.0f, 1.0f) : 0.0f),
+          mar_scale(std::isfinite(m_scale) && m_scale > 0.0f ? m_scale : 8.5f) {
         W.LoadFromCkpt(ckpt_path);
         T.num_trees = num_trees;
         T.Alloc();
         CUDA_CHECK(cudaStreamCreate(&stream));
-        cudaFuncSetAttribute(k_mars_react_llg_ptx<48, 48, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(k_mars_react_llg_ptx<48, 48, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(k_mars_react_llg_ptx<56, 64, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(k_mars_react_llg_ptx<56, 64, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(k_mars_v4_macro_readout_fused_ptx<16, 0, 0, 4, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(k_mars_v4_macro_readout_fused_ptx<16, 1, 1, 6, 6>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(k_mars_v4_macro_readout_fused_ptx<20, 2, 2, 6, 6>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(k_mars_v4_macro_readout_fused_ptx<16, 3, 3, 4, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        CUDA_CHECK(cudaFuncSetAttribute(k_mars_react_llg_ptx<48, 48, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        CUDA_CHECK(cudaFuncSetAttribute(k_mars_react_llg_ptx<48, 48, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        CUDA_CHECK(cudaFuncSetAttribute(k_mars_react_llg_ptx<56, 64, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        CUDA_CHECK(cudaFuncSetAttribute(k_mars_react_llg_ptx<56, 64, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        CUDA_CHECK(cudaFuncSetAttribute(k_mars_v4_macro_readout_fused_ptx<16, 0, 0, 4, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        CUDA_CHECK(cudaFuncSetAttribute(k_mars_v4_macro_readout_fused_ptx<16, 1, 1, 6, 6>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        CUDA_CHECK(cudaFuncSetAttribute(k_mars_v4_macro_readout_fused_ptx<20, 2, 2, 6, 6>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        CUDA_CHECK(cudaFuncSetAttribute(k_mars_v4_macro_readout_fused_ptx<16, 3, 3, 4, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
 
+        auto dev_alloc = [&](auto** pp, size_t bytes) {
+            CUDA_CHECK(cudaMalloc(pp, bytes));
+            owned_dev.push_back(static_cast<void*>(*pp));
+        };
+        auto host_alloc = [&](auto** pp, size_t bytes) {
+            CUDA_CHECK(cudaMallocHost(pp, bytes));
+            owned_host.push_back(static_cast<void*>(*pp));
+            std::memset(static_cast<void*>(*pp), 0, bytes);
+        };
         const size_t M = size_t(max_B) * 64;
         const size_t HM = size_t(max_B) * kH * 64;
-        CUDA_CHECK(cudaMalloc(&d_ded_feat, M * kHopfFeats * 4));
-        CUDA_CHECK(cudaMalloc(&d_phi,      size_t(max_B) * kPhaseDim * 4));
-        CUDA_CHECK(cudaMalloc(&d_gcode,    M * 4 * sizeof(uint32_t)));
-        CUDA_CHECK(cudaMalloc(&d_leg_my,   size_t(max_B) * sizeof(uint64_t)));
-        CUDA_CHECK(cudaMalloc(&d_leg_opp,  size_t(max_B) * sizeof(uint64_t)));
-        CUDA_CHECK(cudaMalloc(&d_S0,       HM * sizeof(uint2)));
-        CUDA_CHECK(cudaMalloc(&d_Scur,     HM * sizeof(uint2)));
-        CUDA_CHECK(cudaMalloc(&d_Smid,     HM * sizeof(uint2)));
-        CUDA_CHECK(cudaMalloc(&d_Sout,     HM * sizeof(uint2)));
-        for (int st = 0; st < kStages; ++st) CUDA_CHECK(cudaMalloc(&d_ax_s0[st], M * kRax * 4));
-        CUDA_CHECK(cudaMalloc(&d_logits,   size_t(max_B) * 65 * 4));
-        CUDA_CHECK(cudaMalloc(&d_val,      size_t(max_B) * 4));
+        dev_alloc(&d_ded_feat, M * kHopfFeats * 4);
+        dev_alloc(&d_phi,      size_t(max_B) * kPhaseDim * 4);
+        dev_alloc(&d_gcode,    M * 4 * sizeof(uint32_t));
+        dev_alloc(&d_leg_my,   size_t(max_B) * sizeof(uint64_t));
+        dev_alloc(&d_leg_opp,  size_t(max_B) * sizeof(uint64_t));
+        dev_alloc(&d_S0,       HM * sizeof(uint2));
+        dev_alloc(&d_Scur,     HM * sizeof(uint2));
+        dev_alloc(&d_Smid,     HM * sizeof(uint2));
+        dev_alloc(&d_Sout,     HM * sizeof(uint2));
+        for (int st = 0; st < kStages; ++st) dev_alloc(&d_ax_s0[st], M * kRax * 4);
+        dev_alloc(&d_logits,   size_t(max_B) * 65 * 4);
+        dev_alloc(&d_val,      size_t(max_B) * 4);
 
-        CUDA_CHECK(cudaMallocHost(&h_best_mv, 4));
-        CUDA_CHECK(cudaMallocHost(&h_pv, 8 * 4));
-        CUDA_CHECK(cudaMallocHost(&h_pv_len, 4));
-        CUDA_CHECK(cudaMallocHost(&h_sims,    4));
-        CUDA_CHECK(cudaMallocHost(&h_hits,    4));
-        CUDA_CHECK(cudaMallocHost(&h_ncnt,    4));
-        CUDA_CHECK(cudaMallocHost(&h_done,    4));
-        CUDA_CHECK(cudaMallocHost(&h_bcnt,    4));
-        CUDA_CHECK(cudaMallocHost(&h_bsum,    4));
-        CUDA_CHECK(cudaMallocHost(&h_root_q,  4));
-        CUDA_CHECK(cudaMallocHost(&h_snap,    sizeof(GpuRootSnap)));
-        CUDA_CHECK(cudaMallocHost(&h_fb_my,     size_t(max_B) * 8));
-        CUDA_CHECK(cudaMallocHost(&h_fb_opp,    size_t(max_B) * 8));
-        CUDA_CHECK(cudaMallocHost(&h_fb_n,      4));
-        CUDA_CHECK(cudaMallocHost(&h_fb_logits, size_t(max_B) * 65 * 4));
-        CUDA_CHECK(cudaMallocHost(&h_fb_val,    size_t(max_B) * 4));
+        const size_t fb_cap = size_t(std::max(max_B, kMaxMoves + 1));
+        host_alloc(&h_best_mv, 4);
+        host_alloc(&h_pv, 8 * 4);
+        host_alloc(&h_pv_len, 4);
+        host_alloc(&h_sims,    4);
+        host_alloc(&h_hits,    4);
+        host_alloc(&h_ncnt,    size_t(kMaxTrees) * 4);
+        host_alloc(&h_done,    4);
+        host_alloc(&h_bcnt,    4);
+        host_alloc(&h_bsum,    4);
+        host_alloc(&h_root_q,  4);
+        host_alloc(&h_snap,    sizeof(GpuRootSnap));
+        host_alloc(&h_fb_my,     fb_cap * 8);
+        host_alloc(&h_fb_opp,    fb_cap * 8);
+        host_alloc(&h_fb_n,      4);
+        host_alloc(&h_fb_logits, fb_cap * 65 * 4);
+        host_alloc(&h_fb_val,    fb_cap * 4);
     }
+
+    ~MarsGpuMctsEngine() {
+        if (gexec)     { cudaGraphExecDestroy(gexec);     gexec = nullptr; }
+        if (graph)     { cudaGraphDestroy(graph);         graph = nullptr; }
+        if (fwd_exec)  { cudaGraphExecDestroy(fwd_exec);  fwd_exec = nullptr; }
+        if (fwd_graph) { cudaGraphDestroy(fwd_graph);     fwd_graph = nullptr; }
+        if (stream)    { cudaStreamDestroy(stream);       stream = nullptr; }
+        for (void* p : owned_dev) if (p) cudaFree(p);
+        owned_dev.clear();
+        for (void* p : owned_host) if (p) cudaFreeHost(p);
+        owned_host.clear();
+    }
+    MarsGpuMctsEngine(const MarsGpuMctsEngine&) = delete;
+    MarsGpuMctsEngine& operator=(const MarsGpuMctsEngine&) = delete;
 
     void LaunchReact(cudaStream_t s, int st, const uint2* mid_in, uint2* out_buf) {
         if (MARS_REACT_BPB == 2 && max_B >= 256) {
@@ -4100,7 +4237,9 @@ public:
         if (gexec) return;
         const int B_tree = std::max(1, max_B / num_trees);
         const int sel_warps = std::min(B_tree, 32);
-        const int wpb = (sel_wpb > 0) ? std::clamp(sel_wpb, 1, 16) : std::clamp(max_B / (4 * sel_sms), 1, 16);
+        // Default keeps the documented one-warp-per-SM selection at B=256/sel_sms=128.
+        const int wpb = (sel_wpb > 0) ? std::clamp(sel_wpb, 1, 16)
+                                      : std::clamp(max_B / (4 * sel_sms), 1, 16);
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
         for (int s = 0; s < graph_steps; ++s) {
             k_mcts_prep_batch<<<1, 1, 0, stream>>>(T);
@@ -4136,16 +4275,24 @@ public:
         CUDA_CHECK(cudaGraphInstantiate(&fwd_exec, fwd_graph, nullptr, nullptr, 0));
     }
 
-    // Ultra-fast CUDA-Graph pinned H2D -> PTX TensorCore Fwd -> D2H for parallel-game GPU-AZ self-play!
+    // CUDA-Graph pinned H2D -> PTX Fwd -> D2H for parallel-game GPU-AZ self-play.
     void EvalBatchFast(int B) {
+        if (B <= 0) return;
+        if (B > max_B)
+            throw std::runtime_error("EvalBatchFast: batch " + std::to_string(B) +
+                                     " exceeds engine max_B " + std::to_string(max_B));
         EnsureFwdGraph();
         *h_fb_n = B;
         CUDA_CHECK(cudaGraphLaunch(fwd_exec, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
-    // Evaluate a raw batch of (my, opp) boards for parity & raw throughput benchmarking
+    // Evaluate a raw batch of (my, opp) boards for parity & throughput benchmarking.
+    // Arbitrary B is chunked into max_B device batches.
     void EvalBatchRaw(const uint64_t* h_my, const uint64_t* h_opp, int B, float* h_logits, float* h_val) {
+        if (B <= 0) return;
+        if (!h_my || !h_opp || !h_logits || !h_val)
+            throw std::runtime_error("EvalBatchRaw: null buffer");
         for (int off = 0; off < B; off += max_B) {
             const int ch = std::min(max_B, B - off);
             CUDA_CHECK(cudaMemcpyAsync(T.batch_my,  h_my  + off, size_t(ch) * 8, cudaMemcpyHostToDevice, stream));
@@ -4164,11 +4311,15 @@ public:
                        bool smart_time = false, double min_ms = 0.0, double max_ms = 0.0, double* time_bank_ms = nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
         EnsureGraph();
-        const double base_ms = time_budget_ms;
-        const double hard_cap_ms = (smart_time && max_ms > base_ms) ? max_ms : base_ms;
+        // Reject NaN/negative budgets: zero time with zero sims is handled as
+        // an immediate root-prior choice rather than an unbounded graph loop.
+        const double base_ms = (std::isfinite(time_budget_ms) && time_budget_ms > 0.0) ? time_budget_ms : 0.0;
+        const double hard_cap_ms = (smart_time && std::isfinite(max_ms) && max_ms > base_ms) ? max_ms : base_ms;
+        const double min_ms_s = (std::isfinite(min_ms) && min_ms >= 0.0) ? std::min(min_ms, hard_cap_ms) : 0.0;
         double cur_target_ms = base_ms;
-        // Leave 0.8 ms safety margin inside GPU %globaltimer so total wall-clock stays STRICTLY <= hard_cap_ms!
-        const uint64_t b_ns = (hard_cap_ms > 1.5) ? uint64_t((hard_cap_ms - 0.8) * 1e6) : uint64_t(std::max(0.0, hard_cap_ms) * 1e6);
+        // Leave 0.8 ms safety margin inside GPU %globaltimer so total wall-clock stays <= hard_cap_ms.
+        const uint64_t b_ns = (hard_cap_ms > 1.5) ? uint64_t((hard_cap_ms - 0.8) * 1e6)
+                                                   : uint64_t(std::max(0.0, hard_cap_ms) * 1e6);
         k_mcts_reset_root<<<num_trees, 32, 0, stream>>>(T, st.my, st.opp, max_sims, b_ns, reuse_tree ? 1 : 0);
         // Root expansion across all T trees if new
         k_mcts_prep_batch<<<1, 1, 0, stream>>>(T);
@@ -4176,8 +4327,11 @@ public:
         EnqueueMarsForward(stream);
         k_mcts_expand_backprop_parallel<<<num_trees, 64, 0, stream>>>(T, d_logits, d_val, inv_pol_temp);
 
-        // Sub-0.25 ms equal-clock budgets (L4/L6): root neural eval IS the full budget -> instant argmax prior!
-        const bool skip_loop = (max_sims <= 0 && hard_cap_ms > 0.0 && hard_cap_ms <= 0.24);
+        // Terminal/no-legal positions need no graph loop; sub-0.25 ms budgets use
+        // the root neural eval as the full budget. Non-positive budgets with no
+        // sim limit also return immediately (never spin with b_ns == 0 / max_sims == 0).
+        const bool no_legal = (st.LegalMask() == 0ULL);
+        const bool skip_loop = no_legal || (max_sims <= 0 && hard_cap_ms <= 0.24);
         for (; !skip_loop;) {
             CUDA_CHECK(cudaGraphLaunch(gexec, stream));
             CUDA_CHECK(cudaMemcpyAsync(h_done, T.done_flag, 4, cudaMemcpyDeviceToHost, stream));
@@ -4190,12 +4344,17 @@ public:
                 const double elapsed = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 const int n1 = h_snap->top1_n, n2 = h_snap->top2_n;
                 const float q1 = h_snap->top1_q, q2 = h_snap->top2_q;
-                // 1) Mathematical early-stop when Move #1 is uncatchable & at least as strong in Q, or position is decided!
-                if (elapsed >= min_ms && h_snap->root_n >= 1600) {
+                const bool q_finite = std::isfinite(q1) && std::isfinite(q2);
+                // 1) Mathematical early-stop only when a real second move has
+                // visits (n2 > 0); n2 == 0 is an under-explored tree, not a
+                // proven uncatchable move.
+                if (elapsed >= min_ms_s && h_snap->root_n >= 1600) {
                     const double rate = (h_snap->total_sims > 200 && elapsed > 2.0) ? (double(h_snap->total_sims) / elapsed) : 320.0;
                     const double rem_sims = rate * std::max(0.0, cur_target_ms - elapsed);
-                    const bool uncatchable = (n2 == 0) || (double(n1) > double(n2) + 0.85 * rem_sims && q1 >= q2 - 0.015f);
-                    const bool decided = (elapsed >= min_ms + 4.0 && std::fabs(q1) > 0.90f && n1 >= 2 * std::max(1, n2));
+                    const bool uncatchable = (n1 > 0 && n2 > 0 && q_finite &&
+                                              double(n1) > double(n2) + 0.85 * rem_sims && q1 >= q2 - 0.015f);
+                    const bool decided = (elapsed >= min_ms_s + 4.0 && q_finite &&
+                                          std::fabs(q1) > 0.90f && n2 > 0 && n1 >= 2 * std::max(1, n2));
                     if (uncatchable || decided) {
                         if (time_bank_ms && elapsed < base_ms) {
                             const double bank_cap = std::max(140.0, 1.20 * base_ms);
@@ -4207,8 +4366,9 @@ public:
                 }
                 // 2) Target reached: dynamically extend ONLY on live, razor-close turning-point fights using banked time!
                 if (elapsed >= cur_target_ms - 1.0) {
-                    const bool close_fight = (std::fabs(q1) < 0.72f) &&
-                                             (double(n2) >= 0.42 * double(std::max(1, n1)) || q2 > q1 + 0.015f);
+                    const bool close_fight = (n2 > 0 && q_finite && std::fabs(q1) < 0.72f) &&
+                                             (double(n2) >= 0.42 * double(std::max(1, n1)) ||
+                                              (n2 > 0 && q2 > q1 + 0.015f));
                     const double min_ext = std::max(14.0, 0.12 * base_ms);
                     const double max_ext = std::max(35.0, 0.30 * base_ms);
                     if (close_fight && cur_target_ms < hard_cap_ms && time_bank_ms && *time_bank_ms >= min_ext) {
@@ -4229,7 +4389,7 @@ public:
         CUDA_CHECK(cudaMemcpyAsync(h_root_q,  T.root_q,     4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(h_sims,    T.total_sims, 4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(h_hits,    T.cache_hits, 4, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(h_ncnt,    T.node_cnt,   4, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h_ncnt,    T.node_cnt,   size_t(num_trees) * 4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(h_bcnt,    T.batch_cnt,  4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(h_bsum,    T.batch_sum,  4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4241,7 +4401,10 @@ public:
         r.root_q     = *h_root_q;
         r.sims       = *h_sims;
         r.cache_hits = *h_hits;
-        r.nodes      = *h_ncnt;
+        int total_nodes = 0;
+        const int stride = kMaxNodes / std::max(1, num_trees);
+        for (int tr = 0; tr < num_trees; ++tr) total_nodes += std::max(0, h_ncnt[tr] - tr * stride);
+        r.nodes      = total_nodes;
         r.fill       = (*h_bcnt > 0) ? (double(*h_bsum) / double(*h_bcnt)) : 0.0;
         r.ms         = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return r;
@@ -4249,24 +4412,46 @@ public:
 };
 
 // =============================================================================
-// Ultra-Fast i9-13900K Exact Bitboard Endgame Solver (Opt-in ONLY: --solver-empties / --wdl-empties!)
-//   - 100% disabled when solver_empties == 0 && wdl_empties == 0 (pure MCTS mode).
-//   - AVX2 4-Lane Simultaneous Kogge-Stone LegalMovesAvx2 + FlipsAvx2 (zero loops, zero branches!)
-//   - Unrolled Eval1, Eval2, Eval3, Eval4 leaves (ZERO LegalMoves calls on bottom 4 plies = ~95% nodes!)
-//   - 100%-Exact StabilityCutoff (corner + full-line + interior fixed-point bound, zero false prunes!)
-//   - 64-byte Cache-Line 2-Way Lock-Free Seqlock TT (4M entries = 128 MB: depth-preferred + always-replace)
-//   - Recursive OpenMP Task-Pool YBWC across 16+ cores (emp >= 13) + ETTC + Exact WDL Mode!
+// Exact Bitboard Endgame Solver (opt-in ONLY: --solver-empties / --wdl-empties)
+//   - Disabled when solver_empties == 0 && wdl_empties == 0 (pure MCTS mode).
+//   - LegalMovesAvx2 uses 4-lane AVX2 vector shifts; FlipsAvx2 is a hybrid of
+//     AVX2 positive rays + scalar LZCNT negative rays (not pure Kogge-Stone).
+//   - Unrolled leaves Eval1, Eval2, Eval3, Eval4, Eval5 cover the bottom 5
+//     empties (zero LegalMoves calls there).
+//   - Exact StabilityCutoff; exact WDL mode; default num_threads = 16.
+//   - 64-byte cache-line 2-way atomic-seqlock TT: 4M buckets x 2 = 8M entries
+//     (256 MB), plus a separate 1M-bucket x 2 = 2M-entry MPC table (64 MB).
+//   - Multi-ProbCut (--mpc-empties / mpc_z > 0) is opt-in and approximate; the
+//     exact score guarantee holds only with mpc_z == 0.
+//   - SolveBestMove/SolveWdlBestMove accept optional timeouts for clock-aware
+//     callers; timeout returns the best completed/ordered legal move safely.
 // =============================================================================
 struct ExactEndgameSolver {
+    using Clock = std::chrono::steady_clock;
+    static inline Clock::time_point DeadlineAfterMs(double timeout_ms) {
+        if (!(std::isfinite(timeout_ms) && timeout_ms > 0.0)) return Clock::time_point::max();
+        const double clamped_ms = std::min(timeout_ms, 1e7); // finite upper bound (10,000 s)
+        int64_t us = int64_t(clamped_ms * 1000.0);
+        if (us < 1) us = 1;
+        return Clock::now() + std::chrono::microseconds(us);
+    }
+    static_assert(std::atomic<uint64_t>::is_always_lock_free, "TT seq/key atomics must be lock-free");
+    static_assert(std::atomic<int8_t>::is_always_lock_free, "TT bound atomic must be lock-free");
+    static_assert(std::atomic<uint8_t>::is_always_lock_free, "TT emp atomic must be lock-free");
     struct alignas(32) TTEntry {
-        std::atomic<uint32_t> seq{0};
-        int8_t lo = -64, hi = 64, best_sq = -1;
-        uint8_t emp = 0;
-        uint64_t my = 0, opp = 0;
+        std::atomic<uint64_t> seq;
+        std::atomic<uint64_t> my, opp;
+        std::atomic<int8_t> lo, hi, best_sq;
+        std::atomic<uint8_t> emp;
+        TTEntry() noexcept : seq(0), my(0), opp(0), lo(-64), hi(64), best_sq(-1), emp(0) {}
     };
     struct alignas(64) TTBucket {
         TTEntry slot[2];  // slot[0] = depth-preferred (highest emp), slot[1] = always-replace!
     };
+    static_assert(sizeof(TTEntry) == 32, "TTEntry must stay 32 bytes (seqlock cache layout)");
+    static_assert(alignof(TTEntry) == 32, "TTEntry alignment must stay 32 bytes");
+    static_assert(sizeof(TTBucket) == 64, "TTBucket must stay one 64-byte cache line");
+    static_assert(alignof(TTBucket) == 64, "TTBucket alignment must stay one cache line");
     static constexpr size_t kTTBuckets = 1u << 22;  // 4M buckets x 2 = 8M entries (256 MB, 1 cache line/bucket!)
     static constexpr uint64_t kCorners = 0x8100000000000081ULL;
     static constexpr uint64_t kQuad[4] = {
@@ -4401,22 +4586,59 @@ struct ExactEndgameSolver {
 
     explicit ExactEndgameSolver(int threads = 16) : tt(kTTBuckets), mpc_tt(kMpcTTBuckets), num_threads(std::max(1, threads)) { InitRays(); }
 
-    void ClearTT() {
-        for (auto& b : tt) {
-            for (int k = 0; k < 2; ++k) {
-                b.slot[k].seq.store(0, std::memory_order_relaxed);
-                b.slot[k].my = 0; b.slot[k].opp = 0;
-                b.slot[k].lo = -64; b.slot[k].hi = 64;
-                b.slot[k].best_sq = -1; b.slot[k].emp = 0;
+    // Acquire the per-slot seqlock by moving the monotonic sequence to odd.
+    // The release fence after the acquire CAS orders the odd marker before any
+    // payload stores (StoreStore ordering required on ARM64), while UnlockEntry
+    // publishes completed payload with a release store.
+    static inline void LockEntry(TTEntry& e, uint64_t& s1) {
+        for (;;) {
+            uint64_t s = e.seq.load(std::memory_order_relaxed);
+            if (s & 1ULL) continue;
+            if (e.seq.compare_exchange_weak(s, s + 1ULL, std::memory_order_acquire,
+                                            std::memory_order_relaxed)) {
+                s1 = s;
+                break;
             }
         }
+        std::atomic_thread_fence(std::memory_order_release);
+    }
+    static inline void UnlockEntry(TTEntry& e, uint64_t s1) {
+        e.seq.store(s1 + 2ULL, std::memory_order_release);
+    }
+    static inline void ResetSlotLocked(TTEntry& e) {
+        e.my.store(0, std::memory_order_relaxed);
+        e.opp.store(0, std::memory_order_relaxed);
+        e.lo.store(-64, std::memory_order_relaxed);
+        e.hi.store(64, std::memory_order_relaxed);
+        e.best_sq.store(-1, std::memory_order_relaxed);
+        e.emp.store(0, std::memory_order_relaxed);
+    }
+    static inline void ClearSlot(TTEntry& e) {
+        // Fast path: already empty/default. Re-check seq with acquire fence so a
+        // concurrent writer cannot be missed.
+        const uint64_t s0 = e.seq.load(std::memory_order_relaxed);
+        if (!(s0 & 1ULL) &&
+            e.my.load(std::memory_order_relaxed) == 0 &&
+            e.opp.load(std::memory_order_relaxed) == 0 &&
+            int(e.lo.load(std::memory_order_relaxed)) == -64 &&
+            int(e.hi.load(std::memory_order_relaxed)) == 64 &&
+            int(e.best_sq.load(std::memory_order_relaxed)) == -1 &&
+            int(e.emp.load(std::memory_order_relaxed)) == 0) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (e.seq.load(std::memory_order_relaxed) == s0) return;
+        }
+        uint64_t s1 = 0;
+        LockEntry(e, s1);
+        ResetSlotLocked(e);
+        UnlockEntry(e, s1);
+    }
+
+    void ClearTT() {
+        for (auto& b : tt) {
+            for (int k = 0; k < 2; ++k) ClearSlot(b.slot[k]);
+        }
         for (auto& b : mpc_tt) {
-            for (int k = 0; k < 2; ++k) {
-                b.slot[k].seq.store(0, std::memory_order_relaxed);
-                b.slot[k].my = 0; b.slot[k].opp = 0;
-                b.slot[k].lo = -64; b.slot[k].hi = 64;
-                b.slot[k].best_sq = -1; b.slot[k].emp = 0;
-            }
+            for (int k = 0; k < 2; ++k) ClearSlot(b.slot[k]);
         }
     }
 
@@ -4512,14 +4734,21 @@ struct ExactEndgameSolver {
         return size_t(h) & (kTTBuckets - 1);
     }
 
+    // Reader half of the seqlock. All payload loads are relaxed atomics; the
+    // acquire seq load + acquire fence before the re-check reject torn entries.
+    // The monotonic 64-bit sequence is never reset, avoiding ABA.
     static inline bool ReadSlot(const TTEntry& e, uint64_t my, uint64_t opp, int& lo, int& hi, int& bsq) {
-        const uint32_t s1 = e.seq.load(std::memory_order_acquire);
-        if (s1 & 1u) return false;
-        const uint64_t em = e.my, eo = e.opp;
-        const int8_t elo = e.lo, ehi = e.hi, ebsq = e.best_sq;
+        const uint64_t s1 = e.seq.load(std::memory_order_acquire);
+        if (s1 & 1ULL) return false;
+        const uint64_t em = e.my.load(std::memory_order_relaxed);
+        const uint64_t eo = e.opp.load(std::memory_order_relaxed);
+        const int elo  = int(e.lo.load(std::memory_order_relaxed));
+        const int ehi  = int(e.hi.load(std::memory_order_relaxed));
+        const int ebsq = int(e.best_sq.load(std::memory_order_relaxed));
         std::atomic_thread_fence(std::memory_order_acquire);
         if (e.seq.load(std::memory_order_relaxed) != s1) return false;
         if (em != my || eo != opp) return false;
+        if (elo > ehi) return false; // never consume an inverted bound interval
         lo = elo; hi = ehi; bsq = ebsq;
         return true;
     }
@@ -4536,37 +4765,90 @@ struct ExactEndgameSolver {
         return false;
     }
 
-    static inline void WriteSlot(TTEntry& e, uint64_t my, uint64_t opp, int new_lo, int new_hi, int bsq, uint8_t emp) {
-        uint32_t s1 = e.seq.load(std::memory_order_relaxed);
-        if (s1 & 1u) return;
-        if (!e.seq.compare_exchange_strong(s1, s1 + 1, std::memory_order_acquire, std::memory_order_relaxed)) return;
-        if (e.my == my && e.opp == opp) {
-            if (new_lo > e.lo) e.lo = int8_t(new_lo);
-            if (new_hi < e.hi) e.hi = int8_t(new_hi);
-            if (bsq >= 0)      e.best_sq = int8_t(bsq);
-            if (emp > e.emp)   e.emp = emp;
-        } else {
-            e.my = my; e.opp = opp;
-            e.lo = int8_t(new_lo); e.hi = int8_t(new_hi); e.best_sq = int8_t(bsq); e.emp = emp;
-        }
-        e.seq.store(s1 + 2, std::memory_order_release);
+    // Merge bounds only when lo <= hi. Returns false if intersecting the
+    // stored interval with [new_lo, new_hi] would invert it (possible across
+    // MPC bound writes); caller then replaces with valid new bounds.
+    static inline bool MergeSlotLocked(TTEntry& e, int new_lo, int new_hi, int bsq, uint8_t emp) {
+        int lo = int(e.lo.load(std::memory_order_relaxed));
+        int hi = int(e.hi.load(std::memory_order_relaxed));
+        int b  = int(e.best_sq.load(std::memory_order_relaxed));
+        int em = int(e.emp.load(std::memory_order_relaxed));
+        if (new_lo > lo) lo = new_lo;
+        if (new_hi < hi) hi = new_hi;
+        if (lo > hi) return false;
+        if (bsq >= 0) b = bsq;
+        if (int(emp) > em) em = int(emp);
+        e.lo.store(int8_t(lo), std::memory_order_relaxed);
+        e.hi.store(int8_t(hi), std::memory_order_relaxed);
+        e.best_sq.store(int8_t(b), std::memory_order_relaxed);
+        e.emp.store(uint8_t(em), std::memory_order_relaxed);
+        return true;
     }
 
-    inline void StoreTT(size_t h, uint64_t my, uint64_t opp, int new_lo, int new_hi, int bsq, int emp, bool is_mpc = false) {
+    static inline void ReplacePayloadLocked(TTEntry& e, int new_lo, int new_hi, int bsq, uint8_t emp) {
+        int b  = int(e.best_sq.load(std::memory_order_relaxed));
+        int em = int(e.emp.load(std::memory_order_relaxed));
+        if (bsq >= 0) b = bsq;
+        if (int(emp) > em) em = int(emp);
+        e.lo.store(int8_t(new_lo), std::memory_order_relaxed);
+        e.hi.store(int8_t(new_hi), std::memory_order_relaxed);
+        e.best_sq.store(int8_t(b), std::memory_order_relaxed);
+        e.emp.store(uint8_t(em), std::memory_order_relaxed);
+    }
+
+    static inline void WriteSlotLocked(TTEntry& e, uint64_t my, uint64_t opp,
+                                       int new_lo, int new_hi, int bsq, uint8_t emp) {
+        if (e.my.load(std::memory_order_relaxed) == my &&
+            e.opp.load(std::memory_order_relaxed) == opp) {
+            if (MergeSlotLocked(e, new_lo, new_hi, bsq, emp)) return;
+            if (new_lo <= new_hi) ReplacePayloadLocked(e, new_lo, new_hi, bsq, emp);
+            else                  ResetSlotLocked(e);
+            return;
+        }
+        if (new_lo > new_hi) return; // refuse an invalid bound interval
+        e.my.store(my, std::memory_order_relaxed);
+        e.opp.store(opp, std::memory_order_relaxed);
+        e.lo.store(int8_t(new_lo), std::memory_order_relaxed);
+        e.hi.store(int8_t(new_hi), std::memory_order_relaxed);
+        e.best_sq.store(int8_t(bsq), std::memory_order_relaxed);
+        e.emp.store(emp, std::memory_order_relaxed);
+    }
+
+    static inline void WriteSlot(TTEntry& e, uint64_t my, uint64_t opp,
+                                 int new_lo, int new_hi, int bsq, uint8_t emp) {
+        uint64_t s1 = 0;
+        LockEntry(e, s1);
+        WriteSlotLocked(e, my, opp, new_lo, new_hi, bsq, emp);
+        UnlockEntry(e, s1);
+    }
+
+    inline void StoreTT(size_t h, uint64_t my, uint64_t opp, int new_lo, int new_hi,
+                        int bsq, int emp, bool is_mpc = false) {
         TTBucket& bk = (is_mpc && emp >= 12) ? mpc_tt[h & (kMpcTTBuckets - 1)] : tt[h];
-        if (bk.slot[0].my == my && bk.slot[0].opp == opp) {
-            WriteSlot(bk.slot[0], my, opp, new_lo, new_hi, bsq, uint8_t(emp));
+        // Lock both slots in slot order (writers only, so no deadlock) and do
+        // every key comparison/insertion/replacement under the locks; this
+        // prevents duplicate same-key insertion in both slots or dropped writes.
+        uint64_t s0 = 0, s1 = 0;
+        LockEntry(bk.slot[0], s0);
+        if (bk.slot[0].my.load(std::memory_order_relaxed) == my &&
+            bk.slot[0].opp.load(std::memory_order_relaxed) == opp) {
+            WriteSlotLocked(bk.slot[0], my, opp, new_lo, new_hi, bsq, uint8_t(emp));
+            UnlockEntry(bk.slot[0], s0);
             return;
         }
-        if (bk.slot[1].my == my && bk.slot[1].opp == opp) {
-            WriteSlot(bk.slot[1], my, opp, new_lo, new_hi, bsq, uint8_t(emp));
+        LockEntry(bk.slot[1], s1);
+        if (bk.slot[1].my.load(std::memory_order_relaxed) == my &&
+            bk.slot[1].opp.load(std::memory_order_relaxed) == opp) {
+            WriteSlotLocked(bk.slot[1], my, opp, new_lo, new_hi, bsq, uint8_t(emp));
+            UnlockEntry(bk.slot[1], s1);
+            UnlockEntry(bk.slot[0], s0);
             return;
         }
-        if (emp >= int(bk.slot[0].emp)) {
-            WriteSlot(bk.slot[0], my, opp, new_lo, new_hi, bsq, uint8_t(emp));
-        } else {
-            WriteSlot(bk.slot[1], my, opp, new_lo, new_hi, bsq, uint8_t(emp));
-        }
+        const int e0 = int(bk.slot[0].emp.load(std::memory_order_relaxed));
+        if (emp >= e0) WriteSlotLocked(bk.slot[0], my, opp, new_lo, new_hi, bsq, uint8_t(emp));
+        else           WriteSlotLocked(bk.slot[1], my, opp, new_lo, new_hi, bsq, uint8_t(emp));
+        UnlockEntry(bk.slot[1], s1);
+        UnlockEntry(bk.slot[0], s0);
     }
 
     // Ultra-fast BMI2 Hardware PEXT 1-empty leaf (~6 CPU cycles, ZERO FlipsAvx2, 100% L1D LUT!)
@@ -4748,14 +5030,31 @@ struct ExactEndgameSolver {
         return -50 + 104 * d_cor + 27 * d_stab - 39 * d_x - 23 * d_c + 44 * d_mob + 59 * d_cmob - 12 * d_disc;
     }
 
+    static inline bool AbortRequested(const std::atomic<bool>* abort_flag, Clock::time_point deadline) {
+        if (!abort_flag) return false;
+        if (abort_flag->load(std::memory_order_relaxed)) return true;
+        // Poll the clock with stride; the abort flag is still checked every node.
+        static thread_local uint32_t poll = 0;
+        if ((poll++ & 255u) != 0u) return false;
+        if (Clock::now() >= deadline) {
+            const_cast<std::atomic<bool>*>(abort_flag)->store(true, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+
     // Fast depth-d shallow alpha-beta in 16x disc units (used for both move ordering & calibrated Multi-ProbCut!)
-    static inline int ShallowEvalAB16(uint64_t my, uint64_t opp, int alpha16, int beta16, int d, int emp, bool prev_pass = false) {
+    // Timeout-aware even at shallow nodes so MPC/ordering cannot overrun the move clock.
+    static inline int ShallowEvalAB16(uint64_t my, uint64_t opp, int alpha16, int beta16, int d, int emp,
+                                      bool prev_pass = false, const std::atomic<bool>* abort_flag = nullptr,
+                                      Clock::time_point deadline = Clock::time_point::max()) {
+        if (AbortRequested(abort_flag, deadline)) return 0;
         if (emp == 0) return 16 * (__builtin_popcountll(my) - __builtin_popcountll(opp));
         if (d <= 0) return FastDiscEval16(my, opp, emp);
         const uint64_t leg = LegalMovesAvx2(my, opp);
         if (!leg) {
             if (prev_pass) return 16 * (__builtin_popcountll(my) - __builtin_popcountll(opp));
-            return -ShallowEvalAB16(opp, my, -beta16, -alpha16, d, emp, true);
+            return -ShallowEvalAB16(opp, my, -beta16, -alpha16, d, emp, true, abort_flag, deadline);
         }
         // Quick corner-first ordering for shallow cutoffs
         uint64_t ord[2] = { leg & kCorners, leg & ~kCorners };
@@ -4764,8 +5063,11 @@ struct ExactEndgameSolver {
             uint64_t rem = ord[g];
             while (rem) {
                 const int sq = __builtin_ctzll(rem); rem &= rem - 1;
+                if (AbortRequested(abort_flag, deadline)) return 0;
                 const uint64_t fl = FlipsAvx2(my, opp, sq);
-                const int v = -ShallowEvalAB16(opp & ~fl, my | (1ULL << sq) | fl, -beta16, -alpha16, d - 1, emp - 1, false);
+                const int v = -ShallowEvalAB16(opp & ~fl, my | (1ULL << sq) | fl, -beta16, -alpha16,
+                                               d - 1, emp - 1, false, abort_flag, deadline);
+                if (AbortRequested(abort_flag, deadline)) return 0;
                 if (v > best) best = v;
                 if (v > alpha16) { alpha16 = v; if (alpha16 >= beta16) return best; }
             }
@@ -4774,7 +5076,10 @@ struct ExactEndgameSolver {
     }
 
     // 2-ply shallow move ordering score for child (opp to move on n_opp, n_my)
-    static inline int ShallowOrder2(uint64_t n_opp, uint64_t n_my, int sq, uint64_t occ, uint64_t odd_m) {
+    static inline int ShallowOrder2(uint64_t n_opp, uint64_t n_my, int sq, uint64_t occ, uint64_t odd_m,
+                                    const std::atomic<bool>* abort_flag = nullptr,
+                                    Clock::time_point deadline = Clock::time_point::max()) {
+        if (AbortRequested(abort_flag, deadline)) return 0;
         const uint64_t ol = LegalMovesAvx2(n_opp, n_my);
         if (!ol) return 3000 + StaticSqBonus(sq, occ);
         const int mob_pen = 32 * __builtin_popcountll(ol) + 110 * __builtin_popcountll(ol & kCorners);
@@ -4782,6 +5087,7 @@ struct ExactEndgameSolver {
         const uint64_t occ2 = n_opp | n_my;
         uint64_t rr = ol;
         while (rr) {
+            if (AbortRequested(abort_flag, deadline)) return 0;
             const int rsq = __builtin_ctzll(rr); rr &= rr - 1;
             const uint64_t rfl = FlipsAvx2(n_opp, n_my, rsq);
             const uint64_t gm = n_my & ~rfl, go = n_opp | (1ULL << rsq) | rfl;
@@ -4793,8 +5099,11 @@ struct ExactEndgameSolver {
         return StaticSqBonus(sq, occ) + (((1ULL << sq) & odd_m) ? 70 : 0) - mob_pen - worst_for_me;
     }
 
-    static inline int ShallowAB(uint64_t my, uint64_t opp, int alpha, int beta, int d) {
-        return ShallowEvalAB16(my, opp, alpha, beta, d, __builtin_popcountll(~(my | opp)), false);
+    static inline int ShallowAB(uint64_t my, uint64_t opp, int alpha, int beta, int d,
+                                const std::atomic<bool>* abort_flag = nullptr,
+                                Clock::time_point deadline = Clock::time_point::max()) {
+        return ShallowEvalAB16(my, opp, alpha, beta, d, __builtin_popcountll(~(my | opp)), false,
+                               abort_flag, deadline);
     }
     static inline uint64_t OddParityMask(uint64_t emp_bb) {
         uint64_t m = 0ULL;
@@ -4805,8 +5114,11 @@ struct ExactEndgameSolver {
         return m;
     }
 
-    // Serial NegaMax with optional Multi-ProbCut (mpc_z == 0.0 -> 100% exact; NEVER pollutes exact TT when mpc_z > 0!)
-    int NegaMax(uint64_t my, uint64_t opp, int alpha, int beta, int emp, bool prev_pass, uint64_t& loc_nodes, float mpc_z = 0.0f) {
+    // Serial NegaMax with optional Multi-ProbCut (mpc_z == 0.0 -> exact; NEVER pollutes exact TT when mpc_z > 0!)
+    int NegaMax(uint64_t my, uint64_t opp, int alpha, int beta, int emp, bool prev_pass, uint64_t& loc_nodes,
+                float mpc_z = 0.0f, const std::atomic<bool>* abort_flag = nullptr,
+                Clock::time_point deadline = Clock::time_point::max()) {
+        if (AbortRequested(abort_flag, deadline)) return 0;
         if (emp == 0) { ++loc_nodes; return __builtin_popcountll(my) - __builtin_popcountll(opp); }
         const uint64_t emp_bb = ~(my | opp);
         if (emp == 1) { ++loc_nodes; return Eval1(my, opp, __builtin_ctzll(emp_bb)); }
@@ -4829,7 +5141,7 @@ struct ExactEndgameSolver {
         const uint64_t leg = LegalMovesAvx2(my, opp);
         if (!leg) {
             if (prev_pass) return __builtin_popcountll(my) - __builtin_popcountll(opp);
-            return -NegaMax(opp, my, -beta, -alpha, emp, true, loc_nodes, mpc_z);
+            return -NegaMax(opp, my, -beta, -alpha, emp, true, loc_nodes, mpc_z, abort_flag, deadline);
         }
 
         const uint64_t occ = my | opp;
@@ -4859,6 +5171,7 @@ struct ExactEndgameSolver {
                     const int sq = __builtin_ctzll(rem); rem &= rem - 1;
                     const uint64_t fl = FlipsAvx2(my, opp, sq);
                     const int val = -Eval5(opp & ~fl, my | (1ULL << sq) | fl, -beta, -alpha, emp_bb ^ (1ULL << sq), false, loc_nodes);
+                    if (AbortRequested(abort_flag, deadline)) return 0;
                     if (val > best) best = val;
                     if (val > alpha) { alpha = val; if (alpha >= beta) return best; }
                 }
@@ -4888,14 +5201,22 @@ struct ExactEndgameSolver {
             const double sigma = (sd == 4) ? (4.8 + 0.28 * double(emp - 4)) : (6.8 + 0.35 * double(emp - 2));
             const int margin = int(std::ceil(double(mpc_z) * sigma * 16.0));
             const int b16 = beta * 16 + margin;
-            if (b16 <= 1024 && ShallowEvalAB16(my, opp, b16 - 1, b16, sd, emp, false) >= b16) {
-                StoreTT(h, my, opp, beta, 64, tt_mv, emp, true);
-                return beta;
+            if (b16 <= 1024) {
+                const int s16 = ShallowEvalAB16(my, opp, b16 - 1, b16, sd, emp, false, abort_flag, deadline);
+                if (AbortRequested(abort_flag, deadline)) return 0;
+                if (s16 >= b16) {
+                    StoreTT(h, my, opp, beta, 64, tt_mv, emp, true);
+                    return beta;
+                }
             }
             const int a16 = alpha * 16 - margin;
-            if (a16 >= -1024 && ShallowEvalAB16(my, opp, a16, a16 + 1, sd, emp, false) <= a16) {
-                StoreTT(h, my, opp, -64, alpha, tt_mv, emp, true);
-                return alpha;
+            if (a16 >= -1024) {
+                const int s16 = ShallowEvalAB16(my, opp, a16, a16 + 1, sd, emp, false, abort_flag, deadline);
+                if (AbortRequested(abort_flag, deadline)) return 0;
+                if (s16 <= a16) {
+                    StoreTT(h, my, opp, -64, alpha, tt_mv, emp, true);
+                    return alpha;
+                }
             }
         }
 
@@ -4905,7 +5226,8 @@ struct ExactEndgameSolver {
         bool searched_first = false;
         if (tt_mv >= 0 && (leg & (1ULL << tt_mv))) {
             const uint64_t fl = FlipsAvx2(my, opp, tt_mv);
-            const int val = -NegaMax(opp & ~fl, my | (1ULL << tt_mv) | fl, -beta, -alpha, emp - 1, false, loc_nodes, mpc_z);
+            const int val = -NegaMax(opp & ~fl, my | (1ULL << tt_mv) | fl, -beta, -alpha, emp - 1, false, loc_nodes, mpc_z, abort_flag, deadline);
+            if (AbortRequested(abort_flag, deadline)) return 0;
             best = val; best_sq = tt_mv; searched_first = true;
             if (val > alpha) alpha = val;
             if (alpha >= beta) {
@@ -4940,11 +5262,13 @@ struct ExactEndgameSolver {
                 const uint64_t nm_b = my | (1ULL << sq) | fl, no_b = opp & ~fl;
                 int val;
                 if (!searched_first && i == 0) {
-                    val = -NegaMax(no_b, nm_b, -beta, -alpha, 6, false, loc_nodes, mpc_z);
+                    val = -NegaMax(no_b, nm_b, -beta, -alpha, 6, false, loc_nodes, mpc_z, abort_flag, deadline);
                 } else {
-                    val = -NegaMax(no_b, nm_b, -alpha - 1, -alpha, 6, false, loc_nodes, mpc_z);
-                    if (val > alpha && val < beta) val = -NegaMax(no_b, nm_b, -beta, -val, 6, false, loc_nodes, mpc_z);
+                    val = -NegaMax(no_b, nm_b, -alpha - 1, -alpha, 6, false, loc_nodes, mpc_z, abort_flag, deadline);
+                    if (AbortRequested(abort_flag, deadline)) return 0;
+                    if (val > alpha && val < beta) val = -NegaMax(no_b, nm_b, -beta, -val, 6, false, loc_nodes, mpc_z, abort_flag, deadline);
                 }
+                if (AbortRequested(abort_flag, deadline)) return 0;
                 if (val > best) { best = val; best_sq = sq; }
                 if (val > alpha) { alpha = val; if (alpha >= beta) break; }
             }
@@ -5001,11 +5325,13 @@ struct ExactEndgameSolver {
         for (int i = 0; i < nm; ++i) {
             int val;
             if (!searched_first && i == 0) {
-                val = -NegaMax(ch_opp[i], ch_my[i], -beta, -alpha, emp - 1, false, loc_nodes, mpc_z);
+                val = -NegaMax(ch_opp[i], ch_my[i], -beta, -alpha, emp - 1, false, loc_nodes, mpc_z, abort_flag, deadline);
             } else {
-                val = -NegaMax(ch_opp[i], ch_my[i], -alpha - 1, -alpha, emp - 1, false, loc_nodes, mpc_z);
-                if (val > alpha && val < beta) val = -NegaMax(ch_opp[i], ch_my[i], -beta, -val, emp - 1, false, loc_nodes, mpc_z);
+                val = -NegaMax(ch_opp[i], ch_my[i], -alpha - 1, -alpha, emp - 1, false, loc_nodes, mpc_z, abort_flag, deadline);
+                if (AbortRequested(abort_flag, deadline)) return 0;
+                if (val > alpha && val < beta) val = -NegaMax(ch_opp[i], ch_my[i], -beta, -val, emp - 1, false, loc_nodes, mpc_z, abort_flag, deadline);
             }
+            if (AbortRequested(abort_flag, deadline)) return 0;
             if (val > best) { best = val; best_sq = mvs[i]; }
             if (val > alpha) alpha = val;
             if (alpha >= beta) break;
@@ -5021,20 +5347,14 @@ struct ExactEndgameSolver {
                     const std::atomic<bool>* abort_flag = nullptr,
                     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
                     const float* ply1_vals = nullptr, float mpc_z = 0.0f) {
-        if (abort_flag && abort_flag->load(std::memory_order_relaxed)) return 0;
+        if (AbortRequested(abort_flag, deadline)) return 0;
         if (emp < 14 || num_threads <= 1) {
-            if (abort_flag && emp >= 11 && std::chrono::steady_clock::now() >= deadline) {
-                const_cast<std::atomic<bool>*>(abort_flag)->store(true, std::memory_order_relaxed);
-                return 0;
-            }
+            // Serial/shallow subsearch is timeout-aware at every node (including emp < 10/5).
             uint64_t ln = 0;
-            const int v = NegaMax(my, opp, alpha, beta, emp, prev_pass, ln, mpc_z);
+            const int v = NegaMax(my, opp, alpha, beta, emp, prev_pass, ln, mpc_z, abort_flag, deadline);
             nodes.fetch_add(ln, std::memory_order_relaxed);
+            if (AbortRequested(abort_flag, deadline)) return 0;
             return v;
-        }
-        if (abort_flag && std::chrono::steady_clock::now() >= deadline) {
-            const_cast<std::atomic<bool>*>(abort_flag)->store(true, std::memory_order_relaxed);
-            return 0;
         }
         const uint64_t leg = LegalMovesAvx2(my, opp);
         if (!leg) {
@@ -5076,14 +5396,22 @@ struct ExactEndgameSolver {
             const double sigma = (sd == 5) ? (4.0 + 0.24 * double(emp - 5)) : (4.8 + 0.28 * double(emp - 4));
             const int margin = int(std::ceil(double(mpc_z) * sigma * 16.0));
             const int b16 = beta * 16 + margin;
-            if (b16 <= 1024 && ShallowEvalAB16(my, opp, b16 - 1, b16, sd, emp, false) >= b16) {
-                StoreTT(h, my, opp, beta, 64, tt_mv, emp, true);
-                return beta;
+            if (b16 <= 1024) {
+                const int s16 = ShallowEvalAB16(my, opp, b16 - 1, b16, sd, emp, false, abort_flag, deadline);
+                if (AbortRequested(abort_flag, deadline)) return 0;
+                if (s16 >= b16) {
+                    StoreTT(h, my, opp, beta, 64, tt_mv, emp, true);
+                    return beta;
+                }
             }
             const int a16 = alpha * 16 - margin;
-            if (a16 >= -1024 && ShallowEvalAB16(my, opp, a16, a16 + 1, sd, emp, false) <= a16) {
-                StoreTT(h, my, opp, -64, alpha, tt_mv, emp, true);
-                return alpha;
+            if (a16 >= -1024) {
+                const int s16 = ShallowEvalAB16(my, opp, a16, a16 + 1, sd, emp, false, abort_flag, deadline);
+                if (AbortRequested(abort_flag, deadline)) return 0;
+                if (s16 <= a16) {
+                    StoreTT(h, my, opp, -64, alpha, tt_mv, emp, true);
+                    return alpha;
+                }
             }
         }
 
@@ -5094,7 +5422,7 @@ struct ExactEndgameSolver {
         if (tt_mv >= 0 && (leg & (1ULL << tt_mv))) {
             const uint64_t fl = FlipsAvx2(my, opp, tt_mv);
             best = -NegaMaxTask(opp & ~fl, my | (1ULL << tt_mv) | fl, -beta, -alpha, emp - 1, false, abort_flag, deadline, nullptr, mpc_z);
-            if (abort_flag && abort_flag->load(std::memory_order_relaxed)) return 0;
+            if (AbortRequested(abort_flag, deadline)) return 0;
             best_sq = tt_mv; searched_first = true;
             if (best > alpha) alpha = best;
             if (alpha >= beta) {
@@ -5133,9 +5461,11 @@ struct ExactEndgameSolver {
             if (ply1_vals && ply1_vals[sq] > -1.5f) {
                 sc = int(10000.0f * (-ply1_vals[sq]));  // 93%-accurate Mars GPU reply value ordering!
             } else if (emp >= 19) {
-                sc = -ShallowAB(n_opp, n_my, -100000, 100000, 2);
+                sc = -ShallowAB(n_opp, n_my, -100000, 100000, 2, abort_flag, deadline);
+                if (AbortRequested(abort_flag, deadline)) return 0;
             } else if (emp >= 17) {
-                sc = ShallowOrder2(n_opp, n_my, sq, my | opp, odd_m);
+                sc = ShallowOrder2(n_opp, n_my, sq, my | opp, odd_m, abort_flag, deadline);
+                if (AbortRequested(abort_flag, deadline)) return 0;
             } else {
                 const uint64_t bit = 1ULL << sq;
                 sc += StaticSqBonus(sq, my | opp) / 2;
@@ -5146,6 +5476,7 @@ struct ExactEndgameSolver {
             }
             mvs[nm] = sq; scs[nm] = sc; ch_my[nm] = n_my; ch_opp[nm] = n_opp; ++nm;
         }
+        if (AbortRequested(abort_flag, deadline)) return 0;
         if (nm == 0) {
             StoreTT(h, my, opp, (best > orig_a) ? best : -64, (best < orig_b) ? best : 64, best_sq, emp, is_mpc);
             return best;
@@ -5166,7 +5497,7 @@ struct ExactEndgameSolver {
         int start_i = 0;
         if (!searched_first) {
             best = -NegaMaxTask(ch_opp[0], ch_my[0], -beta, -alpha, emp - 1, false, abort_flag, deadline, nullptr, mpc_z);
-            if (abort_flag && abort_flag->load(std::memory_order_relaxed)) return 0;
+            if (AbortRequested(abort_flag, deadline)) return 0;
             best_sq = mvs[0];
             if (best > alpha) alpha = best;
             if (alpha >= beta || nm == 1) {
@@ -5211,7 +5542,7 @@ struct ExactEndgameSolver {
                 }
             }
         }
-        if (abort_flag && abort_flag->load(std::memory_order_relaxed)) return 0;
+        if (AbortRequested(abort_flag, deadline)) return 0;
         StoreTT(h, my, opp, (best > orig_a) ? best : -64, (best < orig_b) ? best : 64, best_sq, emp, is_mpc);
         return best;
     }
@@ -5267,90 +5598,151 @@ struct ExactEndgameSolver {
         return nm;
     }
 
-    // Exact full-score endgame solve via WDL-seeded Aspiration (returns exact optimal move & disc diff!)
+    // Exact full-score endgame solve via WDL-seeded Aspiration (returns optimal move & disc diff).
+    // timeout_ms <= 0 => unbounded legacy behavior; timeout_ms > 0 stops at deadline and
+    // returns the best completed/ordered legal move (with *out_timed_out=true).
     int SolveBestMove(const Othello8State& st, int& out_score, const float* policy_logits = nullptr,
-                      const float* child_vals = nullptr) {
+                      const float* child_vals = nullptr, double timeout_ms = 0.0,
+                      bool* out_timed_out = nullptr) {
+        if (out_timed_out) *out_timed_out = false;
         nodes.store(0, std::memory_order_relaxed);
         int mvs[36]; uint64_t ch_my[36], ch_opp[36];
         const int nm = SortRootMoves(st, policy_logits, mvs, ch_my, ch_opp, child_vals);
         if (nm == 0) { out_score = 0; return -1; }
         const int emp = __builtin_popcountll(~(st.my | st.opp));
 
+        const bool timed = std::isfinite(timeout_ms) && timeout_ms > 0.0;
+        std::atomic<bool> abort_flag{false};
+        const std::atomic<bool>* abp = timed ? &abort_flag : nullptr;
+        const Clock::time_point deadline = timed ? DeadlineAfterMs(timeout_ms)
+                                                 : Clock::time_point::max();
+
         if (num_threads <= 1 || emp < 12 || nm == 1) {
             uint64_t ln = 0;
             int alpha = -65, best_sq = mvs[0];
+            bool any = false;
             for (int i = 0; i < nm; ++i) {
+                if (AbortRequested(abp, deadline)) { if (out_timed_out) *out_timed_out = true; break; }
                 int v;
-                if (i == 0) v = -NegaMax(ch_opp[i], ch_my[i], -65, -alpha, emp - 1, false, ln);
-                else {
-                    v = -NegaMax(ch_opp[i], ch_my[i], -alpha - 1, -alpha, emp - 1, false, ln);
-                    if (v > alpha) v = -NegaMax(ch_opp[i], ch_my[i], -65, -v, emp - 1, false, ln);
+                if (i == 0) {
+                    v = -NegaMax(ch_opp[i], ch_my[i], -65, -alpha, emp - 1, false, ln, 0.0f, abp, deadline);
+                } else {
+                    v = -NegaMax(ch_opp[i], ch_my[i], -alpha - 1, -alpha, emp - 1, false, ln, 0.0f, abp, deadline);
+                    if (AbortRequested(abp, deadline)) { if (out_timed_out) *out_timed_out = true; break; }
+                    if (v > alpha) v = -NegaMax(ch_opp[i], ch_my[i], -65, -v, emp - 1, false, ln, 0.0f, abp, deadline);
                 }
-                if (v > alpha) { alpha = v; best_sq = mvs[i]; }
+                if (AbortRequested(abp, deadline)) { if (out_timed_out) *out_timed_out = true; break; }
+                if (!any || v > alpha) { alpha = v; best_sq = mvs[i]; any = true; }
             }
             nodes.store(ln, std::memory_order_relaxed);
-            out_score = alpha;
+            out_score = any ? alpha : 0;
             return best_sq;
         }
 
-        // For emp >= 16: seed TT + PV move with ultra-fast WDL (-1, +1) pass first!
+        // For emp >= 16: seed TT + PV move with ultra-fast WDL (-1, +1) pass first (within timeout).
         int init_a = -65, init_b = 65;
         if (emp >= 16) {
+            if (AbortRequested(abp, deadline)) { if (out_timed_out) *out_timed_out = true; out_score = 0; return mvs[0]; }
+            double wdl_timeout = 0.0;
+            if (timed) {
+                const double rem_ms = std::chrono::duration<double, std::milli>(deadline - Clock::now()).count();
+                if (rem_ms <= 0.0) {
+                    if (out_timed_out) *out_timed_out = true;
+                    out_score = 0;
+                    return mvs[0];
+                }
+                wdl_timeout = rem_ms;
+            }
             int wdl = 0;
-            int wmv = SolveWdlBestMove(st, wdl, policy_logits, 0.0, child_vals);
-            // Re-place WDL best move at index 0!
-            for (int i = 1; i < nm; ++i) {
-                if (mvs[i] == wmv) {
-                    std::swap(mvs[0], mvs[i]);
-                    std::swap(ch_my[0], ch_my[i]);
-                    std::swap(ch_opp[0], ch_opp[i]);
-                    break;
+            int wmv = SolveWdlBestMove(st, wdl, policy_logits, wdl_timeout, child_vals);
+            // Re-place WDL best move at index 0 if it is a legal root move.
+            if (wmv >= 0 && wmv < 64 && (st.LegalMask() & (1ULL << wmv))) {
+                for (int i = 1; i < nm; ++i) {
+                    if (mvs[i] == wmv) {
+                        std::swap(mvs[0], mvs[i]);
+                        std::swap(ch_my[0], ch_my[i]);
+                        std::swap(ch_opp[0], ch_opp[i]);
+                        break;
+                    }
                 }
             }
-            if (wdl == 0) { out_score = 0; return wmv; }  // Exact 0 draw already proven!
+            const uint64_t root_leg = st.LegalMask();
+            const bool aborted_after_wdl = AbortRequested(abp, deadline);
+            if (aborted_after_wdl || wdl == -2) {
+                if (aborted_after_wdl || timed) {
+                    if (out_timed_out) *out_timed_out = true;
+                }
+                out_score = 0;
+                return (wmv >= 0 && wmv < 64 && (root_leg & (1ULL << wmv))) ? wmv : mvs[0];
+            }
+            // Only accept a proven draw when WDL did not time out.
+            if (wdl == 0 && !aborted_after_wdl) {
+                out_score = 0;
+                return mvs[0];  // Exact 0 draw already proven (wmv moved to index 0).
+            }
             if (wdl > 0) init_a = 1;
             else         init_b = -1;
         }
 
         int best_val = -65, best_sq = mvs[0], best_idx = 0;
+        bool best_valid = false;
         #pragma omp parallel num_threads(num_threads)
         {
             #pragma omp single
             {
-                best_val = -NegaMaxTask(ch_opp[0], ch_my[0], -init_b, -init_a, emp - 1, false);
-                if (best_val < init_a || best_val > init_b) {
-                    best_val = -NegaMaxTask(ch_opp[0], ch_my[0], -65, 65, emp - 1, false);
+                int v0 = -NegaMaxTask(ch_opp[0], ch_my[0], -init_b, -init_a, emp - 1, false, abp, deadline);
+                if (!AbortRequested(abp, deadline)) {
+                    if (v0 < init_a || v0 > init_b) {
+                        v0 = -NegaMaxTask(ch_opp[0], ch_my[0], -65, 65, emp - 1, false, abp, deadline);
+                    }
                 }
-                std::atomic<int> shared_a{std::max(best_val, init_a - 1)};
-                std::atomic_flag lock = ATOMIC_FLAG_INIT;
-                #pragma omp taskgroup
-                {
-                    for (int i = 1; i < nm; ++i) {
-                        const uint64_t cm = ch_my[i], co = ch_opp[i];
-                        const int mv = mvs[i], idx = i;
-                        #pragma omp task firstprivate(cm, co, mv, idx, emp, init_b) shared(shared_a, lock, best_val, best_sq, best_idx)
-                        {
-                            int a = shared_a.load(std::memory_order_acquire);
-                            if (a < init_b) {
-                                int v = -NegaMaxTask(co, cm, -a - 1, -a, emp - 1, false);
-                                if (v > a) {
-                                    v = -NegaMaxTask(co, cm, -init_b, -v, emp - 1, false);
+                if (!AbortRequested(abp, deadline)) {
+                    best_val = v0; best_sq = mvs[0]; best_idx = 0; best_valid = true;
+                }
+                if (best_valid) {
+                    std::atomic<int> shared_a{std::max(best_val, init_a - 1)};
+                    std::atomic_flag lock = ATOMIC_FLAG_INIT;
+                    #pragma omp taskgroup
+                    {
+                        for (int i = 1; i < nm; ++i) {
+                            const uint64_t cm = ch_my[i], co = ch_opp[i];
+                            const int mv = mvs[i], idx = i;
+                            #pragma omp task firstprivate(cm, co, mv, idx, emp, init_b, abp, deadline) shared(shared_a, lock, best_val, best_sq, best_idx, best_valid)
+                            {
+                                if (!AbortRequested(abp, deadline)) {
+                                    int a = shared_a.load(std::memory_order_acquire);
+                                    if (a < init_b) {
+                                        int v = -NegaMaxTask(co, cm, -a - 1, -a, emp - 1, false, abp, deadline);
+                                        if (!AbortRequested(abp, deadline) && v > a) {
+                                            v = -NegaMaxTask(co, cm, -init_b, -v, emp - 1, false, abp, deadline);
+                                        }
+                                        if (!AbortRequested(abp, deadline)) {
+                                            while (lock.test_and_set(std::memory_order_acquire)) {}
+                                            if (!best_valid || v > best_val || (v == best_val && idx < best_idx)) {
+                                                best_val = v; best_sq = mv; best_idx = idx; best_valid = true;
+                                            }
+                                            if (v > shared_a.load(std::memory_order_relaxed)) {
+                                                shared_a.store(v, std::memory_order_release);
+                                            }
+                                            lock.clear(std::memory_order_release);
+                                        }
+                                    }
                                 }
-                                while (lock.test_and_set(std::memory_order_acquire)) {}
-                                if (v > best_val || (v == best_val && idx < best_idx)) {
-                                    best_val = v; best_sq = mv; best_idx = idx;
-                                }
-                                if (v > shared_a.load(std::memory_order_relaxed)) {
-                                    shared_a.store(v, std::memory_order_release);
-                                }
-                                lock.clear(std::memory_order_release);
                             }
                         }
                     }
                 }
             }
         }
-        StoreTT(Hash(st.my, st.opp), st.my, st.opp, best_val, best_val, best_sq, emp);
+        const bool aborted = AbortRequested(abp, deadline);
+        if (aborted) { if (out_timed_out) *out_timed_out = true; }
+        if (!best_valid) {
+            out_score = 0;
+            return mvs[0];
+        }
+        if (!aborted) {
+            StoreTT(Hash(st.my, st.opp), st.my, st.opp, best_val, best_val, best_sq, emp);
+        }
         out_score = best_val;
         return best_sq;
     }
@@ -5366,11 +5758,11 @@ struct ExactEndgameSolver {
         if (nm == 0) { out_wdl = 0; return -1; }
         const int emp = __builtin_popcountll(~(st.my | st.opp));
 
+        const bool timed = std::isfinite(timeout_ms) && timeout_ms > 0.0;
         std::atomic<bool> abort_flag{false};
-        const std::atomic<bool>* abp = (timeout_ms > 0.0) ? &abort_flag : nullptr;
-        const auto deadline = (timeout_ms > 0.0)
-            ? (std::chrono::steady_clock::now() + std::chrono::microseconds(int64_t(timeout_ms * 1000.0)))
-            : std::chrono::steady_clock::time_point::max();
+        const std::atomic<bool>* abp = timed ? &abort_flag : nullptr;
+        const auto deadline = timed ? DeadlineAfterMs(timeout_ms)
+                                    : std::chrono::steady_clock::time_point::max();
 
         int best_wdl = -2, best_sq = mvs[0];
         #pragma omp parallel num_threads(num_threads)
@@ -5419,12 +5811,22 @@ struct ExactEndgameSolver {
                 }
             }
         }
-        if (abort_flag.load(std::memory_order_relaxed) && best_wdl < 0) {
-            out_wdl = -2;  // Timed out before proving a win or draw
-            return -1;
+        bool aborted = abort_flag.load(std::memory_order_relaxed);
+        if (timed && !aborted && Clock::now() >= deadline) {
+            abort_flag.store(true, std::memory_order_relaxed);
+            aborted = true;
+        }
+        const uint64_t root_leg = st.LegalMask();
+        const bool best_legal = (best_sq >= 0 && best_sq < 64 && (root_leg & (1ULL << best_sq)));
+        const int fallback_mv = best_legal ? best_sq : mvs[0];
+        if (aborted && best_wdl < 1) {
+            // Draw/loss/unknown is not fully proven across all root moves after
+            // an abort; never report a false PROVEN DRAW. Preserve a legal move.
+            out_wdl = -2;
+            return fallback_mv;
         }
         out_wdl = best_wdl;
-        return best_sq;
+        return fallback_mv;
     }
 
     // Independent unpruned/minimal single-thread reference minimax for soundness verification!
@@ -5477,6 +5879,7 @@ struct MarsGpuAlphaBeta {
 
     uint64_t gpu_batches = 0, gpu_evals = 0, cache_hits = 0, ab_nodes = 0;
     bool timed_out = false;
+    std::atomic<bool> node_abort{false};
     std::chrono::steady_clock::time_point deadline;
 
     MarsGpuAlphaBeta(MarsGpuMctsEngine& e, ExactEndgameSolver* sol = nullptr)
@@ -5514,22 +5917,37 @@ struct MarsGpuAlphaBeta {
         e.my = my; e.opp = opp; e.score = sc; e.valid = 1;
     }
 
+    inline bool CheckDeadline() {
+        if (timed_out) return true;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timed_out = true;
+            return true;
+        }
+        return false;
+    }
+
     // Batch-evaluate any uncached boards in `bm/bo[0..n-1]` using CUDA-Graph EvalBatchFast!
+    // Arbitrary n is supported: misses are collected dynamically and evaluated in max_B chunks.
     void BatchEvalBoards(const uint64_t* bm, const uint64_t* bo, int n, int* out_sc) {
-        int miss_idx[512];
-        int nm = 0;
+        if (n <= 0 || timed_out) return;
+        if (CheckDeadline()) return;
+        std::vector<int> miss_idx;
+        miss_idx.reserve(size_t(n));
         for (int i = 0; i < n; ++i) {
             int sc = 0;
             if (ProbeEval(bm[i], bo[i], sc)) {
                 out_sc[i] = sc;
             } else {
-                miss_idx[nm++] = i;
+                miss_idx.push_back(i);
             }
         }
-        for (int off = 0; off < nm; off += eng.max_B) {
-            const int ch = std::min(eng.max_B, nm - off);
+        const int nm = int(miss_idx.size());
+        const int chunk_cap = std::max(1, eng.max_B);
+        for (int off = 0; off < nm; off += chunk_cap) {
+            if (CheckDeadline()) return;
+            const int ch = std::min(chunk_cap, nm - off);
             for (int k = 0; k < ch; ++k) {
-                const int idx = miss_idx[off + k];
+                const int idx = miss_idx[size_t(off + k)];
                 eng.h_fb_my[k]  = bm[idx];
                 eng.h_fb_opp[k] = bo[idx];
             }
@@ -5537,16 +5955,19 @@ struct MarsGpuAlphaBeta {
             ++gpu_batches;
             gpu_evals += uint64_t(ch);
             for (int k = 0; k < ch; ++k) {
-                const int idx = miss_idx[off + k];
+                const int idx = miss_idx[size_t(off + k)];
                 const int sc = NeuralScore(eng.h_fb_val[k]);
                 out_sc[idx] = sc;
                 StoreEval(bm[idx], bo[idx], sc);
             }
+            if (CheckDeadline()) return;
         }
     }
 
     // Exact 1-ply frontier: evaluates all legal children in ONE GPU batch!
     int Eval1PlyBatch(uint64_t my, uint64_t opp, int& best_sq) {
+        best_sq = -1;
+        if (CheckDeadline()) return 0;
         const uint64_t leg = ExactEndgameSolver::LegalMovesAvx2(my, opp);
         if (!leg) {
             best_sq = -1;
@@ -5554,8 +5975,10 @@ struct MarsGpuAlphaBeta {
                 return ExactDiscScore(__builtin_popcountll(my) - __builtin_popcountll(opp));
             int sc = 0;
             if (!ProbeEval(opp, my, sc)) {
+                if (CheckDeadline()) return 0;
                 eng.h_fb_my[0] = opp; eng.h_fb_opp[0] = my;
                 eng.EvalBatchFast(1); ++gpu_batches; ++gpu_evals;
+                if (CheckDeadline()) return 0;
                 sc = NeuralScore(eng.h_fb_val[0]);
                 StoreEval(opp, my, sc);
             }
@@ -5585,36 +6008,48 @@ struct MarsGpuAlphaBeta {
         // Pack only non-terminals
         uint64_t qm[36], qo[36]; int qidx[36], qn = 0;
         for (int i = 0; i < nm; ++i) if (!is_term[i]) { qm[qn] = bm[i]; qo[qn] = bo[i]; qidx[qn++] = i; }
-        int qsc[36];
-        if (qn > 0) BatchEvalBoards(qm, qo, qn, qsc);
+        int qsc[36] = {};
+        if (qn > 0) {
+            BatchEvalBoards(qm, qo, qn, qsc);
+            if (timed_out) { best_sq = -1; return 0; }
+        }
+        if (CheckDeadline()) { best_sq = -1; return 0; }
         for (int i = 0; i < nm; ++i) scs[i] = is_term[i] ? term_sc[i] : 0;
         for (int k = 0; k < qn; ++k) scs[qidx[k]] = -qsc[k];
 
-        int best = -kInf; best_sq = mvs[0];
+        int best = std::numeric_limits<int>::min(); best_sq = mvs[0];
         for (int i = 0; i < nm; ++i) {
             if (scs[i] > best) { best = scs[i]; best_sq = mvs[i]; }
         }
         return best;
     }
 
-    // Exact 2-ply frontier: evaluates ALL grandchildren in ONE GPU CUDA-Graph batch (~0.18 ms)!
+    // Exact 2-ply frontier: enumerates and evaluates ALL grandchildren (no fixed
+    // 512 cap and no kInf fallback). Grandchild counts above the old cap (e.g.
+    // 522/532/533/596 legal positions) are chunked through BatchEvalBoards.
     int Eval2PlyBatch(uint64_t my, uint64_t opp, int& best_sq) {
+        best_sq = -1;
+        if (CheckDeadline()) return 0;
         const uint64_t leg = ExactEndgameSolver::LegalMovesAvx2(my, opp);
         if (!leg) {
             best_sq = -1;
             if (!ExactEndgameSolver::LegalMovesAvx2(opp, my))
                 return ExactDiscScore(__builtin_popcountll(my) - __builtin_popcountll(opp));
             int dummy = -1;
-            return -Eval1PlyBatch(opp, my, dummy);
+            const int sc = -Eval1PlyBatch(opp, my, dummy);
+            if (timed_out) return 0;
+            return sc;
         }
         int mvs[36], nm = 0;
-        int child_start[36], child_cnt[36], child_fixed[36];
-        bool child_is_fixed[36];
+        std::vector<int> child_start, child_cnt, child_fixed;
+        std::vector<uint8_t> child_is_fixed;
+        child_start.reserve(36); child_cnt.reserve(36); child_fixed.reserve(36);
+        child_is_fixed.reserve(36);
 
-        uint64_t gm[512], go[512];
-        int g_fixed[512];
-        bool g_is_fixed[512];
-        int ng = 0;
+        std::vector<uint64_t> gm, go;
+        std::vector<int> g_fixed;
+        std::vector<uint8_t> g_is_fixed;
+        gm.reserve(1200); go.reserve(1200); g_fixed.reserve(1200); g_is_fixed.reserve(1200);
 
         uint64_t rem = leg;
         while (rem) {
@@ -5623,63 +6058,79 @@ struct MarsGpuAlphaBeta {
             const uint64_t c_opp = my | (1ULL << sq) | fl;  // my's stones after move
             const uint64_t c_my  = opp & ~fl;               // opp's stones (opp to move!)
             mvs[nm] = sq;
-            child_start[nm] = ng;
+            child_start.push_back(int(gm.size()));
             const uint64_t rleg = ExactEndgameSolver::LegalMovesAvx2(c_my, c_opp);
             if (!rleg) {
                 if (!ExactEndgameSolver::LegalMovesAvx2(c_opp, c_my)) {
-                    child_is_fixed[nm] = true;
-                    child_fixed[nm] = ExactDiscScore(__builtin_popcountll(c_opp) - __builtin_popcountll(c_my));
-                    child_cnt[nm] = 0;
+                    child_is_fixed.push_back(1);
+                    child_fixed.push_back(ExactDiscScore(__builtin_popcountll(c_opp) - __builtin_popcountll(c_my)));
+                    child_cnt.push_back(0);
                 } else {
                     // Opp passes -> my to move on (c_opp, c_my)!
-                    child_is_fixed[nm] = false;
-                    if (ng < 512) {
-                        gm[ng] = c_opp; go[ng] = c_my; g_is_fixed[ng] = false; ++ng;
-                        child_cnt[nm] = 1;
-                    } else {
-                        child_is_fixed[nm] = true; child_fixed[nm] = 0; child_cnt[nm] = 0;
-                    }
+                    child_is_fixed.push_back(0);
+                    child_fixed.push_back(0);
+                    gm.push_back(c_opp); go.push_back(c_my);
+                    g_is_fixed.push_back(0); g_fixed.push_back(0);
+                    child_cnt.push_back(1);
                 }
             } else {
-                child_is_fixed[nm] = false;
+                child_is_fixed.push_back(0);
+                child_fixed.push_back(0);
                 uint64_t rr = rleg;
                 int cnt = 0;
-                while (rr && ng < 512) {
+                while (rr) {
                     const int rsq = __builtin_ctzll(rr); rr &= rr - 1;
                     const uint64_t rfl = ExactEndgameSolver::FlipsAvx2(c_my, c_opp, rsq);
                     const uint64_t g_my  = c_opp & ~rfl;                  // my to move!
                     const uint64_t g_opp = c_my | (1ULL << rsq) | rfl;    // opp's stones
-                    if (!ExactEndgameSolver::LegalMovesAvx2(g_my, g_opp) &&
-                        !ExactEndgameSolver::LegalMovesAvx2(g_opp, g_my)) {
-                        g_is_fixed[ng] = true;
-                        g_fixed[ng] = ExactDiscScore(__builtin_popcountll(g_my) - __builtin_popcountll(g_opp));
-                    } else {
-                        g_is_fixed[ng] = false;
-                        gm[ng] = g_my; go[ng] = g_opp;
-                    }
-                    ++ng; ++cnt;
+                    const bool term = !ExactEndgameSolver::LegalMovesAvx2(g_my, g_opp) &&
+                                      !ExactEndgameSolver::LegalMovesAvx2(g_opp, g_my);
+                    gm.push_back(g_my); go.push_back(g_opp);
+                    g_is_fixed.push_back(term ? 1 : 0);
+                    g_fixed.push_back(term ? ExactDiscScore(__builtin_popcountll(g_my) - __builtin_popcountll(g_opp)) : 0);
+                    ++cnt;
                 }
-                child_cnt[nm] = cnt;
+                child_cnt.push_back(cnt);
             }
             ++nm;
         }
 
-        // Batch-evaluate all non-terminal grandchildren in ONE CUDA-Graph call!
-        uint64_t qm[512], qo[512]; int qidx[512], qn = 0;
-        for (int g = 0; g < ng; ++g) if (!g_is_fixed[g]) { qm[qn] = gm[g]; qo[qn] = go[g]; qidx[qn++] = g; }
-        int qsc[512];
-        if (qn > 0) BatchEvalBoards(qm, qo, qn, qsc);
-        for (int k = 0; k < qn; ++k) g_fixed[qidx[k]] = qsc[k];
+        // Batch-evaluate every non-terminal grandchild (chunked by eng.max_B inside BatchEvalBoards).
+        std::vector<uint64_t> qm, qo;
+        std::vector<int> qidx, qsc;
+        qm.reserve(gm.size()); qo.reserve(gm.size()); qidx.reserve(gm.size());
+        for (int g = 0; g < int(gm.size()); ++g) {
+            if (!g_is_fixed[size_t(g)]) {
+                qm.push_back(gm[size_t(g)]);
+                qo.push_back(go[size_t(g)]);
+                qidx.push_back(g);
+            }
+        }
+        const int qn = int(qidx.size());
+        if (qn > 0) {
+            qsc.assign(size_t(qn), 0);
+            BatchEvalBoards(qm.data(), qo.data(), qn, qsc.data());
+            if (timed_out) { best_sq = -1; return 0; }
+            for (int k = 0; k < qn; ++k) g_fixed[size_t(qidx[size_t(k)])] = qsc[size_t(k)];
+        }
+        if (CheckDeadline()) { best_sq = -1; return 0; }
 
-        int best = -kInf; best_sq = mvs[0];
+        int best = std::numeric_limits<int>::min();
+        best_sq = mvs[0];
         for (int i = 0; i < nm; ++i) {
             int csc;
-            if (child_is_fixed[i]) {
-                csc = child_fixed[i];
+            if (child_is_fixed[size_t(i)]) {
+                csc = child_fixed[size_t(i)];
             } else {
-                csc = kInf;
-                const int s0 = child_start[i], s1 = s0 + child_cnt[i];
-                for (int g = s0; g < s1; ++g) csc = std::min(csc, g_fixed[g]);
+                const int s0 = child_start[size_t(i)];
+                const int s1 = s0 + child_cnt[size_t(i)];
+                if (s1 <= s0) {
+                    csc = 0;  // no legal reply; should only occur in handled fixed cases
+                } else {
+                    csc = std::numeric_limits<int>::max();
+                    for (int g = s0; g < s1; ++g)
+                        csc = std::min(csc, g_fixed[size_t(g)]);
+                }
             }
             if (csc > best) { best = csc; best_sq = mvs[i]; }
         }
@@ -5696,16 +6147,23 @@ struct MarsGpuAlphaBeta {
 
         const int emp = __builtin_popcountll(~(my | opp));
         if (emp == 0) return ExactDiscScore(__builtin_popcountll(my) - __builtin_popcountll(opp));
-        // Seamless transition to 100%-exact endgame solver inside Alpha-Beta!
+        // Seamless transition to exact endgame solver inside Alpha-Beta, still
+        // bounded by the alpha-beta search deadline.
         if (emp <= 10 && end_sol != nullptr) {
             uint64_t ln = 0;
-            const int disc = end_sol->NegaMax(my, opp, -65, 65, emp, prev_pass, ln);
+            const int disc = end_sol->NegaMax(my, opp, -65, 65, emp, prev_pass, ln,
+                                              0.0f, &node_abort, deadline);
+            if (timed_out || node_abort.load(std::memory_order_relaxed)) {
+                timed_out = true;
+                return 0;
+            }
             return ExactDiscScore(disc);
         }
 
         if (depth <= 1) {
             int bsq = -1;
             const int sc = Eval1PlyBatch(my, opp, bsq);
+            if (timed_out) return 0;
             if (bsq >= 0) {
                 AbTT& e = tt[HashBoard(my, opp, kAbTTSize - 1)];
                 if (e.my != my || e.opp != opp || e.depth <= 1) {
@@ -5717,6 +6175,7 @@ struct MarsGpuAlphaBeta {
         if (depth == 2) {
             int bsq = -1;
             const int sc = Eval2PlyBatch(my, opp, bsq);
+            if (timed_out) return 0;
             if (bsq >= 0) {
                 AbTT& e = tt[HashBoard(my, opp, kAbTTSize - 1)];
                 if (e.my != my || e.opp != opp || e.depth <= 2) {
@@ -5776,6 +6235,7 @@ struct MarsGpuAlphaBeta {
         if (depth >= 4 && tt_mv < 0 && nm >= 2) {
             int cscs[36];
             BatchEvalBoards(ch_opp, ch_my, nm, cscs);
+            if (timed_out) return 0;
             for (int i = 0; i < nm; ++i) scs[i] = 500000 - cscs[i] * 30;
         }
         for (int i = 1; i < nm; ++i) {
@@ -5824,8 +6284,11 @@ struct MarsGpuAlphaBeta {
 
     AbResult Search(const Othello8State& st, double budget_ms) {
         const auto t0 = std::chrono::steady_clock::now();
-        deadline = t0 + std::chrono::microseconds(int64_t(std::max(1.0, budget_ms - 0.5) * 1000.0));
+        const double safe_budget_ms = (std::isfinite(budget_ms) && budget_ms > 0.0) ? budget_ms : 0.0;
+        deadline = t0 + std::chrono::microseconds(
+            int64_t(std::max(0.01, safe_budget_ms - 0.5) * 1000.0));
         gpu_batches = 0; gpu_evals = 0; cache_hits = 0; ab_nodes = 0; timed_out = false;
+        node_abort.store(false, std::memory_order_relaxed);
         std::memset(killers, -1, sizeof(killers));
 
         const uint64_t leg = ExactEndgameSolver::LegalMovesAvx2(st.my, st.opp);
@@ -5843,9 +6306,17 @@ struct MarsGpuAlphaBeta {
             ch_opp[nm] = st.opp & ~fl;
             ++nm;
         }
-        // Depth-1 initial ordering via single GPU batch (0.15 ms)
-        int cscs[36];
+        // Depth-1 initial ordering via single GPU batch (0.15 ms), bounded by deadline.
+        if (CheckDeadline()) {
+            const double ms = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return AbResult{mvs[0], 0, 0, gpu_batches, gpu_evals, cache_hits, ms};
+        }
+        int cscs[36] = {};
         BatchEvalBoards(ch_opp, ch_my, nm, cscs);
+        if (timed_out) {
+            const double ms = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return AbResult{mvs[0], 0, 0, gpu_batches, gpu_evals, cache_hits, ms};
+        }
         int root_sc[36];
         for (int i = 0; i < nm; ++i) root_sc[i] = -cscs[i];
         auto sort_root = [&]() {
@@ -5922,8 +6393,13 @@ struct Tier1Sample {
     uint64_t my, opp, legal_mask, near_mask;
     float value; uint8_t best_sq, empty_cnt, pad[2]; float policy[65];
 };
+static_assert(sizeof(Tier1Sample) == 304, "Tier1Sample size check");
 
 // Binary GPU-AZ Self-Play Sample Format (magic 0x31425A41 = "AZB1", 296 bytes/sample)
+// Format versions are distinguishable:
+//   version 1 = legacy ambiguous direct targets (no longer written here)
+//   version 2 = RunGpuSelfPlay direct root_q/final_disc targets
+//   version 3 = RunGpuGumbelSelfPlay TD(lambda) Black-frame targets
 struct AzSample {
     uint64_t my, opp;
     float    policy[65];
@@ -5938,8 +6414,8 @@ static_assert(sizeof(AzSample) == 296, "AzSample size check");
 // =============================================================================
 // High-Throughput Parallel-Game GPU-AZ Self-Play (G=256 concurrent trees, ZERO Virtual Loss!)
 //   - KataGo playout cap randomization (full_sims=400 w/ Dirichlet noise vs fast_sims=64)
-//   - Exact <=10-empty endgame termination (0.05 ms/board -> 100% exact ground-truth final_disc!)
-//   - Single pinned CUDA-Graph EvalBatchFast(256) -> ~650-730 K zero-VL MCTS sims/sec!
+//   - Exact endgame termination when empties <= --exact-emp (default 10; uses exact NegaMax TT)
+//   - Single pinned CUDA-Graph EvalBatchFast batch per step across G=eng.max_B concurrent games
 // =============================================================================
 struct AzNode {
     uint64_t my = 0, opp = 0;
@@ -5993,8 +6469,11 @@ struct AzGameSlot {
         st = Othello8State::Initial();
         ply = 0;
         history.clear();
-        // Random opening plies (0..rand_open_plies) for broad opening coverage
-        std::uniform_int_distribution<int> d_op(0, rand_open_plies);
+        // Random opening plies (0..rand_open_plies) for broad opening coverage.
+        // Clamp defensively so a negative/invalid CLI value cannot construct an
+        // invalid uniform_int_distribution.
+        const int ro = std::clamp(rand_open_plies, 0, 60);
+        std::uniform_int_distribution<int> d_op(0, ro);
         const int n_rand = d_op(rng);
         for (int k = 0; k < n_rand && !st.IsTerminal(); ++k) {
             uint64_t lg = st.LegalMask();
@@ -6125,6 +6604,18 @@ static void RunGpuSelfPlay(MarsGpuMctsEngine& eng, const std::string& out_path,
                            int target_games, int full_sims, int fast_sims, float full_prob,
                            int exact_emp, float dir_alpha, float dir_eps, int rand_open, uint32_t seed,
                            float sp_vscale = 5.8f) {
+    target_games = std::max(1, target_games);
+    if (full_sims < 16)
+        throw std::runtime_error("Self-play requires --full-sims >= 16 (a full game needs >=16 root visits)");
+    full_sims = std::max(16, full_sims);
+    fast_sims = std::max(1, fast_sims);
+    full_prob = std::isfinite(full_prob) ? std::clamp(full_prob, 0.0f, 1.0f) : 0.25f;
+    if (!(full_prob > 0.0f))
+        throw std::runtime_error("Self-play requires --full-prob > 0 to emit full-search AZB samples");
+    exact_emp = std::clamp(exact_emp, 0, 16);
+    dir_alpha = (std::isfinite(dir_alpha) && dir_alpha > 0.0f) ? dir_alpha : 0.30f;
+    dir_eps = (std::isfinite(dir_eps) && dir_eps > 0.0f) ? std::clamp(dir_eps, 0.0f, 1.0f) : 0.0f;
+    sp_vscale = (std::isfinite(sp_vscale) && sp_vscale > 0.0f) ? sp_vscale : 5.8f;
     const int G = eng.max_B;
     const size_t n_g = static_cast<size_t>(G);
     std::vector<AzGameSlot> slots(n_g);
@@ -6151,7 +6642,7 @@ static void RunGpuSelfPlay(MarsGpuMctsEngine& eng, const std::string& out_path,
             // Exact ground-truth endgame score at <= exact_emp empties (~0.04 ms via TT+parity NegaMax!)
             uint64_t ln = 0;
             const int emp = __builtin_popcountll(~(s.st.my | s.st.opp));
-            disc_cur = sp_solver.NegaMax(s.st.my, s.st.opp, -65, 65, emp, false, ln);
+            disc_cur = sp_solver.NegaMax(s.st.my, s.st.opp, -65, 65, emp, s.st.passed_last, ln);
         }
         const int final_black = s.st.black_to_move ? disc_cur : -disc_cur;
         if (final_black > 0) ++b_wins;
@@ -6246,6 +6737,10 @@ static void RunGpuSelfPlay(MarsGpuMctsEngine& eng, const std::string& out_path,
                             }
                         }
                     }
+                    if (chosen < 0 || chosen >= 64 || !(leg & (1ULL << chosen))) {
+                        if (best_mv >= 0 && best_mv < 64 && (leg & (1ULL << best_mv))) chosen = best_mv;
+                        else chosen = __builtin_ctzll(leg);
+                    }
                     s.st = s.st.Apply(chosen); ++s.ply; s.need_root_init = true;
                     continue;
                 }
@@ -6284,11 +6779,14 @@ static void RunGpuSelfPlay(MarsGpuMctsEngine& eng, const std::string& out_path,
     }
 
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (out_samples.empty())
+        throw std::runtime_error("Self-play produced no AZB samples; check --full-sims/--full-prob");
     std::ofstream f(out_path, std::ios::binary);
     if (!f) throw std::runtime_error("Cannot open " + out_path + " for write");
-    const uint32_t hdr[4] = {0x31425A41u, 1u, uint32_t(out_samples.size()), uint32_t(sizeof(AzSample))};
+    const uint32_t hdr[4] = {0x31425A41u, 2u, uint32_t(out_samples.size()), uint32_t(sizeof(AzSample))};
     f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
     f.write(reinterpret_cast<const char*>(out_samples.data()), std::streamsize(out_samples.size() * sizeof(AzSample)));
+    if (!f) throw std::runtime_error("Failed writing " + out_path);
     std::printf("[GPU-AZ SELFPLAY] %d games (%d B / %d W / %d D) -> %zu full-%ds samples in %.1fs (%.1f games/s, %.1f K evals/s) -> %s\n",
                 done_games, b_wins, w_wins, draws, out_samples.size(), full_sims, dt,
                 done_games / std::max(1e-6, dt), total_evals / (1000.0 * std::max(1e-6, dt)), out_path.c_str());
@@ -6296,11 +6794,11 @@ static void RunGpuSelfPlay(MarsGpuMctsEngine& eng, const std::string& out_path,
 }
 
 // =============================================================================
-// Gumbel-MCTS Completed-Q Sequential Halving + Exact Solver-Anchored TD(lambda)@emp12!
+// Gumbel-MCTS Completed-Q Sequential Halving + Exact Solver-Anchored TD(lambda)
 // (Danihelka et al., ICLR 2022 + mctx qtransform_completed_by_mix_value)
 //   - ZERO raw visit-count 1-hot collapse: smooth Completed-Q target pi = softmax(logits + sigma(Q_hat))
 //   - Guaranteed monotonic policy improvement at 64-128 sims/move across G=256 parallel games (ZERO VL!)
-//   - Exact solver termination at emp <= exact_emp (12 -> ~0.15ms) + Black-frame backward TD(lambda)!
+//   - Exact solver termination at emp <= exact_emp (CLI default 10; e.g. 12) + Black-frame backward TD(lambda)
 // =============================================================================
 struct GumbelGameSlot {
     Othello8State st = Othello8State::Initial();
@@ -6335,7 +6833,8 @@ struct GumbelGameSlot {
         st = Othello8State::Initial();
         ply = 0;
         history.clear();
-        std::uniform_int_distribution<int> d_op(std::max(0, rand_open_plies - 2), rand_open_plies);
+        const int ro = std::clamp(rand_open_plies, 0, 60);
+        std::uniform_int_distribution<int> d_op(std::max(0, ro - 2), ro);
         const int n_rand = d_op(rng);
         for (int k = 0; k < n_rand && !st.IsTerminal(); ++k) {
             uint64_t lg = st.LegalMask();
@@ -6359,11 +6858,31 @@ struct GumbelGameSlot {
     }
 
     void SetupNextRound() {
+        if (cur_m <= 1) {
+            round_idx = 0;
+            round_target = 0;
+            rem_sims = 0;
+            return;
+        }
+        if (rem_sims <= 0) {
+            round_idx = 0;
+            round_target = 0;
+            return;
+        }
+        // Never schedule more candidates or simulations than remaining budget.
+        if (cur_m > rem_sims) cur_m = rem_sims;
+        if (cur_m <= 1) {
+            round_idx = 0;
+            round_target = 0;
+            rem_sims = 0;
+            return;
+        }
         int r = 0;
         for (int t = cur_m; t > 1; t /= 2) ++r;
-        const int pc = std::max(1, (r <= 1) ? (rem_sims / std::max(1, cur_m)) : (rem_sims / std::max(1, r * cur_m)));
+        const int pc = std::max(1, (r <= 1) ? (rem_sims / std::max(1, cur_m))
+                                            : (rem_sims / std::max(1, r * cur_m)));
         round_idx = 0;
-        round_target = cur_m * pc;
+        round_target = std::min(cur_m * pc, rem_sims);
         rem_sims = std::max(0, rem_sims - round_target);
     }
 
@@ -6394,13 +6913,16 @@ struct GumbelGameSlot {
         const int ce = cands[round_idx % cur_m];
         ++round_idx;
 
-        const AzNode& rt = nodes[0];
-        if (edges[size_t(rt.first_edge + ce)].child < 0) {
-            const int8_t mv = edges[size_t(rt.first_edge + ce)].mv;
+        // Copy node fields before any nodes.push_back: references into `nodes`
+        // can be invalidated by vector reallocation.
+        const int root_edge = nodes[0].first_edge + ce;
+        const uint64_t root_my = nodes[0].my, root_opp = nodes[0].opp;
+        if (edges[size_t(root_edge)].child < 0) {
+            const int8_t mv = edges[size_t(root_edge)].mv;
             AzNode child;
-            const uint64_t fl = ExactEndgameSolver::FlipsAvx2(rt.my, rt.opp, mv);
-            child.my  = rt.opp & ~fl;
-            child.opp = rt.my | (1ULL << mv) | fl;
+            const uint64_t fl = ExactEndgameSolver::FlipsAvx2(root_my, root_opp, mv);
+            child.my  = root_opp & ~fl;
+            child.opp = root_my | (1ULL << mv) | fl;
             const uint64_t cleg = ExactEndgameSolver::LegalMovesAvx2(child.my, child.opp);
             if (!cleg && !ExactEndgameSolver::LegalMovesAvx2(child.opp, child.my)) {
                 child.is_term = 1;
@@ -6408,10 +6930,10 @@ struct GumbelGameSlot {
                 child.v = std::tanh(float(diff) / vscale);
             }
             const int cid = int(nodes.size());
-            edges[size_t(rt.first_edge + ce)].child = cid;
+            edges[size_t(root_edge)].child = cid;
             nodes.push_back(child);
         }
-        int cur = edges[size_t(rt.first_edge + ce)].child;
+        int cur = edges[size_t(root_edge)].child;
 
         // Depth >= 1: Standard PUCT subtree descent!
         for (int depth = 1; depth < 76; ++depth) {
@@ -6465,6 +6987,7 @@ struct GumbelGameSlot {
     }
 
     void ExpandAndBackprop(const float* logits, float val, int k_top) {
+        const int kt = std::clamp(k_top, 1, 36);
         const int lid = path[path_len - 1];
         AzNode& nd = nodes[size_t(lid)];
         nd.v = val;
@@ -6506,7 +7029,7 @@ struct GumbelGameSlot {
                     ord[k] = k;
                 }
                 std::sort(ord, ord + nm, [&](int a, int b) { return gl[a] > gl[b]; });
-                cur_m = std::min(k_top, nm);
+                cur_m = std::max(1, std::min(kt, nm));
                 for (int k = 0; k < cur_m; ++k) cands[k] = ord[k];
                 root_ready = true;
                 SetupNextRound();
@@ -6519,6 +7042,14 @@ struct GumbelGameSlot {
 static void RunGpuGumbelSelfPlay(MarsGpuMctsEngine& eng, const std::string& out_path,
                                  int target_games, int gumbel_sims, int k_top, float c_visit, float c_scale,
                                  int exact_emp, int rand_open, float td_lambda, float sp_vscale, uint32_t seed) {
+    target_games = std::max(1, target_games);
+    gumbel_sims = std::max(1, gumbel_sims);
+    k_top = std::clamp(k_top, 1, 36);
+    c_visit = (std::isfinite(c_visit) && c_visit > 0.0f) ? c_visit : 50.0f;
+    c_scale = (std::isfinite(c_scale) && c_scale > 0.0f) ? c_scale : 0.10f;
+    exact_emp = std::clamp(exact_emp, 0, 16);
+    td_lambda = std::isfinite(td_lambda) ? std::clamp(td_lambda, 0.0f, 1.0f) : 0.85f;
+    sp_vscale = (std::isfinite(sp_vscale) && sp_vscale > 0.0f) ? sp_vscale : 8.5f;
     const int G = eng.max_B;
     const size_t n_g = static_cast<size_t>(G);
     std::vector<GumbelGameSlot> slots(n_g);
@@ -6545,7 +7076,7 @@ static void RunGpuGumbelSelfPlay(MarsGpuMctsEngine& eng, const std::string& out_
         } else {
             uint64_t ln = 0;
             const int emp = __builtin_popcountll(~(s.st.my | s.st.opp));
-            disc_cur = sp_solver.NegaMax(s.st.my, s.st.opp, -65, 65, emp, false, ln);
+            disc_cur = sp_solver.NegaMax(s.st.my, s.st.opp, -65, 65, emp, s.st.passed_last, ln);
         }
         const int final_black = s.st.black_to_move ? disc_cur : -disc_cur;
         if (final_black > 0) ++b_wins;
@@ -6600,6 +7131,7 @@ static void RunGpuGumbelSelfPlay(MarsGpuMctsEngine& eng, const std::string& out_
                 }
                 if (!s.root_ready) break;
 
+                if (s.cur_m <= 0) s.cur_m = 1;
                 if (s.round_idx >= s.round_target) {
                     const AzNode& rt = s.nodes[0];
                     const int nm = int(rt.num_moves);
@@ -6618,7 +7150,8 @@ static void RunGpuGumbelSelfPlay(MarsGpuMctsEngine& eng, const std::string& out_
                             : s.root_v;
                         sc[k] = s.root_g[k] + s.root_logits[k] + sig_mult * (qk + 1.0f);
                     }
-                    std::sort(s.cands, s.cands + s.cur_m, [&](int a, int b) { return sc[a] > sc[b]; });
+                    if (s.cur_m > 1) std::sort(s.cands, s.cands + s.cur_m, [&](int a, int b) { return sc[a] > sc[b]; });
+                    const int win_k = s.cands[0];
                     s.cur_m = s.cur_m / 2;
                     if (s.cur_m <= 1 || s.rem_sims <= 0) {
                         // Compute exact Danihelka et al. Completed-Q policy target pi_target!
@@ -6666,8 +7199,11 @@ static void RunGpuGumbelSelfPlay(MarsGpuMctsEngine& eng, const std::string& out_
                         ++total_moves;
                         if (imp_top_sq != s.root_top1_raw) ++top1_changed;
 
-                        const int win_k = s.cands[0];
-                        const int win_cid = s.edges[size_t(rt.first_edge + win_k)].child;
+                        const int win_edge = rt.first_edge + win_k;
+                        const bool win_edge_ok = (rt.first_edge >= 0 && win_k >= 0 &&
+                                                  win_k < int(rt.num_moves) &&
+                                                  win_edge >= 0 && win_edge < int(s.edges.size()));
+                        const int win_cid = win_edge_ok ? s.edges[size_t(win_edge)].child : -1;
                         const int win_n = (win_cid >= 0) ? s.nodes[size_t(win_cid)].n : 0;
                         const float win_q = (win_n >= 4) ? (-s.nodes[size_t(win_cid)].w / float(win_n)) : v_mix;
 
@@ -6679,7 +7215,13 @@ static void RunGpuGumbelSelfPlay(MarsGpuMctsEngine& eng, const std::string& out_
                         p.black_to_move = s.st.black_to_move ? 1 : 0;
                         s.history.push_back(p);
 
-                        const int chosen = s.edges[size_t(rt.first_edge + win_k)].mv;
+                        int chosen = win_edge_ok ? s.edges[size_t(win_edge)].mv : -1;
+                        if (chosen < 0 || chosen >= 64 || !(leg & (1ULL << chosen))) {
+                            const int fb = rt.first_edge;
+                            const int fb_mv = (fb >= 0 && fb < int(s.edges.size())) ? s.edges[size_t(fb)].mv : -1;
+                            chosen = (fb_mv >= 0 && fb_mv < 64 && (leg & (1ULL << fb_mv)))
+                                ? fb_mv : __builtin_ctzll(leg);
+                        }
                         s.st = s.st.Apply(chosen); ++s.ply; s.need_root_init = true; s.root_ready = false;
                         continue;
                     }
@@ -6717,11 +7259,14 @@ static void RunGpuGumbelSelfPlay(MarsGpuMctsEngine& eng, const std::string& out_
     }
 
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (out_samples.empty())
+        throw std::runtime_error("Gumbel self-play produced no AZB samples");
     std::ofstream f(out_path, std::ios::binary);
     if (!f) throw std::runtime_error("Cannot open " + out_path + " for write");
-    const uint32_t hdr[4] = {0x31425A41u, 1u, uint32_t(out_samples.size()), uint32_t(sizeof(AzSample))};
+    const uint32_t hdr[4] = {0x31425A41u, 3u, uint32_t(out_samples.size()), uint32_t(sizeof(AzSample))};
     f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
     f.write(reinterpret_cast<const char*>(out_samples.data()), std::streamsize(out_samples.size() * sizeof(AzSample)));
+    if (!f) throw std::runtime_error("Failed writing " + out_path);
     std::printf("[GUMBEL-TD SELFPLAY] %d games (%d B / %d W / %d D) -> %zu samples (sims=%d top=%d emp<=%d lam=%.2f) in %.1fs (%.1f gm/s, %.1f K eval/s) | H(pi)=%.2f top1_chg=%.1f%% -> %s\n",
                 done_games, b_wins, w_wins, draws, out_samples.size(), gumbel_sims, k_top, exact_emp, td_lambda, dt,
                 done_games / std::max(1e-6, dt), total_evals / (1000.0 * std::max(1e-6, dt)),
@@ -6732,10 +7277,51 @@ static void RunGpuGumbelSelfPlay(MarsGpuMctsEngine& eng, const std::string& out_
 
 static std::vector<Tier1Sample> LoadTier1(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("Cannot open " + path);
-    uint32_t hdr[4]{}; f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-    std::vector<Tier1Sample> out(hdr[2]);
+    if (!f) throw std::runtime_error("Cannot open Tier1 probe: " + path);
+    f.seekg(0, std::ios::end);
+    const std::streamoff file_size = f.tellg();
+    if (!f || file_size < 16)
+        throw std::runtime_error("Malformed/truncated Tier1 probe: " + path);
+    f.seekg(0, std::ios::beg);
+    uint32_t hdr[4]{};
+    f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (!f || f.gcount() != std::streamsize(sizeof(hdr)))
+        throw std::runtime_error("Truncated Tier1 probe header: " + path);
+    constexpr uint32_t kTier1Magic = 0x38544F53u;  // bytes "SOT8"-style probe magic
+    if (hdr[0] != kTier1Magic)
+        throw std::runtime_error("Bad Tier1 probe magic: " + path);
+    if (hdr[1] != 1u)
+        throw std::runtime_error("Unsupported Tier1 probe version: " + path);
+    if (hdr[3] != uint32_t(sizeof(Tier1Sample)))
+        throw std::runtime_error("Tier1 probe record size mismatch: " + path);
+    constexpr uint64_t kMaxProbeSamples = 1000000ull;
+    const uint64_t count = hdr[2];
+    if (count == 0 || count > kMaxProbeSamples)
+        throw std::runtime_error("Invalid/empty Tier1 probe count: " + path);
+    const uint64_t expected_size = 16ull + count * uint64_t(sizeof(Tier1Sample));
+    if (uint64_t(file_size) != expected_size)
+        throw std::runtime_error("Tier1 probe size mismatch/trailing data: " + path);
+    std::vector<Tier1Sample> out(size_t(count));
     f.read(reinterpret_cast<char*>(out.data()), std::streamsize(out.size() * sizeof(Tier1Sample)));
+    if (!f || f.gcount() != std::streamsize(out.size() * sizeof(Tier1Sample)) ||
+        f.peek() != std::char_traits<char>::eof())
+        throw std::runtime_error("Truncated Tier1 probe payload: " + path);
+    static_assert(sizeof(Tier1Sample) == sizeof(marsv4::cpu::Tier1Sample),
+                  "engine/CPU Tier1Sample layouts must match");
+    for (size_t i = 0; i < out.size(); ++i) {
+        const auto& s = out[i];
+        marsv4::cpu::Tier1Sample cs{};
+        cs.my = s.my; cs.opp = s.opp;
+        cs.legal_mask = s.legal_mask; cs.near_mask = s.near_mask;
+        cs.value = s.value; cs.best_sq = s.best_sq; cs.empty_cnt = s.empty_cnt;
+        cs.pad[0] = s.pad[0]; cs.pad[1] = s.pad[1];
+        std::memcpy(cs.policy, s.policy, sizeof(cs.policy));
+        std::string why;
+        if (!marsv4::cpu::ValidateTier1Sample(cs, &why)) {
+            throw std::runtime_error("Malformed Tier1 probe record " + std::to_string(i) +
+                                     " in " + path + ": " + why);
+        }
+    }
     return out;
 }
 
@@ -6753,6 +7339,150 @@ namespace {
 using namespace marsv4::othello8;
 using namespace marsv4_engine;
 
+static bool ParseStrictLongLong(const std::string& s, long long& out) {
+    if (s.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(s.c_str(), &end, 10);
+    if (errno == ERANGE || end == s.c_str() || *end != '\0') return false;
+    out = v;
+    return true;
+}
+
+static bool ParseStrictDouble(const std::string& s, double& out) {
+    if (s.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (errno == ERANGE || end == s.c_str() || *end != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+static bool ParseStrictHexU64(const std::string& raw, uint64_t& out) {
+    std::string s = raw;
+    if (s.size() >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s = s.substr(2);
+    if (s.empty() || s.size() > 16) return false;
+    for (char c : s) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (!std::isxdigit(u)) return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s.c_str(), &end, 16);
+    if (errno == ERANGE || end == s.c_str() || *end != '\0') return false;
+    out = uint64_t(v);
+    return true;
+}
+
+static bool ParseGtpColor(const std::string& tok, bool& is_black) {
+    std::string s = tok;
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "b" || s == "black") { is_black = true; return true; }
+    if (s == "w" || s == "white") { is_black = false; return true; }
+    return false;
+}
+
+static std::vector<marsv4::cpu::Tier1Sample> LoadCpuTier1Strict(const std::string& path) {
+    static_assert(sizeof(marsv4::cpu::Tier1Sample) == 304, "CPU Tier1Sample size check");
+    auto src = marsv4_engine::LoadTier1(path);  // strict local loader (magic/version/size/finite)
+    std::vector<marsv4::cpu::Tier1Sample> out;
+    out.reserve(src.size());
+    for (const auto& s : src) {
+        marsv4::cpu::Tier1Sample d{};
+        d.my = s.my; d.opp = s.opp; d.legal_mask = s.legal_mask; d.near_mask = s.near_mask;
+        d.value = s.value; d.best_sq = s.best_sq; d.empty_cnt = s.empty_cnt;
+        d.pad[0] = s.pad[0]; d.pad[1] = s.pad[1];
+        std::memcpy(d.policy, s.policy, sizeof(d.policy));
+        out.push_back(d);
+    }
+    return out;
+}
+
+struct ProbeParityStats {
+    int n = 0;
+    int legal_boards = 0;
+    int top1_match = 0;
+    double mean_dv = 0.0, max_dv = 0.0;
+    double mean_dl = 0.0, max_dl = 0.0;
+    bool finite = false;
+    bool pass = false;
+};
+
+static ProbeParityStats CheckGpuCpuParity(const std::vector<Tier1Sample>& val,
+                                          MarsGpuMctsEngine& eng,
+                                          marsv4::cpu::CpuV4Model& cm) {
+    ProbeParityStats st;
+    st.n = int(val.size());
+    if (st.n <= 0) return st;
+    std::vector<uint64_t> hm(size_t(st.n)), ho(size_t(st.n));
+    for (int i = 0; i < st.n; ++i) { hm[size_t(i)] = val[size_t(i)].my; ho[size_t(i)] = val[size_t(i)].opp; }
+    std::vector<float> glgs(size_t(st.n) * 65), gvs(size_t(st.n));
+    eng.EvalBatchRaw(hm.data(), ho.data(), st.n, glgs.data(), gvs.data());
+    bool finite = true;
+    double sum_dv = 0.0, sum_dl = 0.0;
+    int dl_cnt = 0;
+    for (int i = 0; i < st.n; ++i) {
+        const float* lg = &glgs[size_t(i) * 65];
+        if (!std::isfinite(gvs[size_t(i)])) finite = false;
+        for (int q = 0; q < 65; ++q) if (!std::isfinite(lg[q])) finite = false;
+        Othello8State s; s.my = hm[size_t(i)]; s.opp = ho[size_t(i)]; s.black_to_move = true; s.passed_last = false;
+        float clgs[65]{};
+        marsv4::cpu::CpuV4Model::DumpTap tap{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, clgs};
+        const auto cpv = cm.Eval(s, 1.0f, &tap);
+        if (!std::isfinite(cpv.value)) finite = false;
+        for (int q = 0; q < 65; ++q) if (!std::isfinite(clgs[q])) finite = false;
+        const double dv = std::fabs(double(gvs[size_t(i)]) - double(cpv.value));
+        st.max_dv = std::max(st.max_dv, dv);
+        sum_dv += dv;
+        for (int q = 0; q < 65; ++q) {
+            const double dl = std::fabs(double(lg[q]) - double(clgs[q]));
+            st.max_dl = std::max(st.max_dl, dl);
+            sum_dl += dl;
+            ++dl_cnt;
+        }
+        const uint64_t leg = LegalMovesBitboard(s.my, s.opp);
+        if (leg != 0ULL) {
+            ++st.legal_boards;
+            int cg = -1, cc = -1;
+            float bg = -1e30f, bc = -1e30f;
+            for (int sq = 0; sq < 64; ++sq) {
+                if (!(leg & (1ULL << sq))) continue;
+                if (lg[sq] > bg) { bg = lg[sq]; cg = sq; }
+                if (clgs[sq] > bc) { bc = clgs[sq]; cc = sq; }
+            }
+            if (cg == cc && cg >= 0) ++st.top1_match;
+        }
+    }
+    st.mean_dv = sum_dv / double(st.n);
+    st.mean_dl = (dl_cnt > 0) ? (sum_dl / double(dl_cnt)) : 0.0;
+    st.finite = finite;
+    const bool top1_ok = (st.legal_boards > 0) &&
+                         (st.top1_match * 100 >= 99 * st.legal_boards);  // <=1% Top-1 misses on legal-move boards
+    st.pass = finite && top1_ok &&
+              st.max_dv <= 0.02 && st.mean_dv <= 0.01 &&
+              st.max_dl <= 0.5 && st.mean_dl <= 0.1;
+    return st;
+}
+
+static const char* const kGtpCommands[] = {
+    "protocol_version", "name", "version", "list_commands", "known_command",
+    "boardsize", "clear_board", "showboard", "play", "genmove", "quit",
+    "time_settings", "set_bb"
+};
+static bool IsKnownGtpCommand(const std::string& c) {
+    for (const char* k : kGtpCommands) if (c == k) return true;
+    return false;
+}
+static std::string GtpCommandListText() {
+    std::string out;
+    for (const char* k : kGtpCommands) {
+        if (!out.empty()) out += '\n';
+        out += k;
+    }
+    return out;
+}
+
 static float EstDiscMarginFromQ(float q) {
     const float qc = std::clamp(q, -0.9995f, 0.9995f);
     return std::clamp(8.5f * std::atanh(qc), -64.0f, 64.0f);
@@ -6769,7 +7499,7 @@ static std::string FormatPv(const int* pv, int len) {
 
 static void PrintMainUsage() {
     std::printf(
-        "Mars v4 — 63.80 KB Q1.15 / 31.90 KB INT8 Spinor Othello Engine & Trainer\n"
+        "Mars v4 — LOMG v11 FP32 Spinor Othello Engine & Trainer (Q1.15/INT8 CPU simulations only)\n"
         "Usage:\n"
         "  ./marsv4 play     [--movetime 50] [--human black|white] [--ckpt weights/marsv4_champion.mars] [--cpu] [--no-solver]\n"
         "  ./marsv4 bench    [--movetime 50] [--batch 256] [--ckpt weights/marsv4_champion.mars] [--probe data/othello8_val_probe_400.bin]\n"
@@ -6778,11 +7508,13 @@ static void PrintMainUsage() {
         "  ./marsv4 test     [--cpu] [--full] [--ckpt weights/marsv4_champion.mars] [--probe data/othello8_val_probe_400.bin]\n"
         "  ./marsv4 train    --data data/eg_master_v4_clean_v4.egd4 --extra-val data/val_l22_clean.egd4 \\\n"
         "                    --probe data/othello8_val_probe_400.bin --opt mp2s|adamw --out weights/retrained.mars\n"
-        "  ./marsv4 gtp      [--ckpt weights/marsv4_champion.mars] [--movetime 50] [--solver-empties 16] [--wdl-empties 23]\n");
+        "  ./marsv4 gtp      [--ckpt weights/marsv4_champion.mars] [--movetime 50] [--solver-empties N] [--wdl-empties N]\n"
+        "                    (GTP solver thresholds default to 0/off unless the corresponding flag is passed)\n");
 }
 
 static bool RunDeterministicCpuTests(const std::string& ckpt_path, const std::string& probe_path,
                                      bool full_probe, int solver_threads) {
+    (void)full_probe;  // probe parity always evaluates every board (fail closed)
     marsv4::cpu::InitHostGeoTables();
     ExactEndgameSolver::InitRays();
     bool ok = true;
@@ -6799,7 +7531,7 @@ static bool RunDeterministicCpuTests(const std::string& ckpt_path, const std::st
         ok = ok && p_ok;
     }
 
-    // 2. AVX2 4-lane Kogge-Stone Bitboard Parity + Exact Endgame Solver Soundness vs RefMinimax
+    // 2. AVX2 4-lane Bitboard Parity + Hybrid AVX2/LZCNT Flips/Solver Soundness vs RefMinimax
     {
         std::mt19937 rng(20261221u);
         auto gen_board = [&](int target_emp) {
@@ -6839,13 +7571,22 @@ static bool RunDeterministicCpuTests(const std::string& ckpt_path, const std::st
                 const int wmv_p = sol.SolveWdlBestMove(s, wdl_p);
                 ++nchk;
                 if (sc_p != sc_ref) ++wrong_sc;
-                Othello8State af = s.Apply(mv_p);
-                if (-ExactEndgameSolver::RefMinimax(af.my, af.opp, -65, 65, false) != sc_ref) ++wrong_mv;
+                const uint64_t test_leg = s.LegalMask();
+                if (mv_p >= 0 && mv_p < 64 && (test_leg & (1ULL << mv_p))) {
+                    Othello8State af = s.Apply(mv_p);
+                    if (-ExactEndgameSolver::RefMinimax(af.my, af.opp, -65, 65, false) != sc_ref) ++wrong_mv;
+                } else {
+                    ++wrong_mv;
+                }
                 const int ref_wdl = (sc_ref > 0) ? 1 : ((sc_ref < 0) ? -1 : 0);
-                Othello8State waf = s.Apply(wmv_p);
-                const int wsc = -ExactEndgameSolver::RefMinimax(waf.my, waf.opp, -65, 65, false);
-                const int wwdl = (wsc > 0) ? 1 : ((wsc < 0) ? -1 : 0);
-                if (wdl_p != ref_wdl || wwdl != ref_wdl) ++wrong_wdl;
+                if (wmv_p >= 0 && wmv_p < 64 && (test_leg & (1ULL << wmv_p))) {
+                    Othello8State waf = s.Apply(wmv_p);
+                    const int wsc = -ExactEndgameSolver::RefMinimax(waf.my, waf.opp, -65, 65, false);
+                    const int wwdl = (wsc > 0) ? 1 : ((wsc < 0) ? -1 : 0);
+                    if (wdl_p != ref_wdl || wwdl != ref_wdl) ++wrong_wdl;
+                } else {
+                    ++wrong_wdl;
+                }
             }
         }
         const bool pass = (bb_err == 0 && wrong_sc == 0 && wrong_mv == 0 && wrong_wdl == 0);
@@ -6916,20 +7657,31 @@ static bool RunDeterministicCpuTests(const std::string& ckpt_path, const std::st
         ok = ok && pass;
     }
 
-    // 6. Probe-400 CPU FP32 / Q1.15 / INT8 Parity
+    // 6. Probe-400 CPU FP32 / Q1.15 / INT8 Parity (fail closed; all probe boards)
     {
-        std::ifstream f(probe_path);
-        if (f.good()) {
-            auto probe = marsv4::cpu::LoadTier1(probe_path);
-            const int n_eval = full_probe ? int(probe.size()) : std::min<int>(32, int(probe.size()));
-            std::vector<marsv4::cpu::Tier1Sample> sub(probe.begin(), probe.begin() + n_eval);
-            auto qres = marsv4::cpu::RunQ15ParityV4(cm.sp, cm.P, sub);
-            const bool pass = (qres.valid && qres.leg_fp32 >= 99.0 && qres.leg_int8 >= 99.0 && qres.max_norm_err < 1e-3);
+        try {
+            auto probe = LoadCpuTier1Strict(probe_path);
+            const int n_eval = int(probe.size());
+            auto qres = marsv4::cpu::RunQ15ParityV4(cm.sp, cm.P, probe);
+            const bool finite = std::isfinite(qres.leg_fp32) && std::isfinite(qres.leg_q15) &&
+                                std::isfinite(qres.leg_int8) && std::isfinite(qres.top1_fp32) &&
+                                std::isfinite(qres.top1_q15) && std::isfinite(qres.top1_int8) &&
+                                std::isfinite(qres.mae_fp32) && std::isfinite(qres.mae_q15) &&
+                                std::isfinite(qres.mae_int8) && std::isfinite(qres.max_norm_err);
+            const bool pass = qres.valid && n_eval > 0 && finite &&
+                              qres.leg_fp32 >= 99.0 && qres.leg_q15 >= 99.0 && qres.leg_int8 >= 99.0 &&
+                              qres.mae_fp32 >= 0.0 && qres.mae_fp32 <= 0.6 &&
+                              std::fabs(qres.mae_q15 - qres.mae_fp32) <= 0.05 &&
+                              std::fabs(qres.mae_int8 - qres.mae_fp32) <= 0.05 &&
+                              std::fabs(qres.top1_q15 - qres.top1_fp32) <= 10.0 &&
+                              std::fabs(qres.top1_int8 - qres.top1_fp32) <= 10.0 &&
+                              qres.max_norm_err < 1e-3;
             std::printf("  [6/6 CPU FP32/Q1.15/INT8    ] n=%d Leg=%.1f%% MAE=%.3f/%.3f/%.3f -> [%s]\n",
                         n_eval, qres.leg_fp32, qres.mae_fp32, qres.mae_q15, qres.mae_int8, pass ? "PASS" : "FAIL");
             ok = ok && pass;
-        } else {
-            std::printf("  [6/6 CPU FP32/Q1.15/INT8    ] skipped (probe not found: %s)\n", probe_path.c_str());
+        } catch (const std::exception& e) {
+            std::printf("  [6/6 CPU FP32/Q1.15/INT8    ] FAILED (probe error: %s) -> [FAIL]\n", e.what());
+            ok = false;
         }
     }
     return ok;
@@ -6969,10 +7721,52 @@ int main(int argc, char** argv) {
     double time_ms = 50.0, open_ms = -1.0, mid_ms = -1.0, late_mid_ms = -1.0, precliff_ms = -1.0, end_ms = -1.0, wdl_cap_frac = -1.0;
     float c_puct = 1.25f, vl_weight = 1.0f, fpu_red = 0.15f, pol_temp = 1.0f, mpc_z = 1.9f, mar_blend = 0.0f, mar_scale = 8.5f;
     bool reuse_tree = false, keep_gpu_warm = true, use_lcb = false, use_ab = false, smart_time = false;
-    bool cpu_only = false, full_probe = false, solver_overridden = false;
+    bool cpu_only = false, full_probe = false;
+    bool solver_empties_set = false, wdl_empties_set = false, mpc_empties_set = false;
 
-    for (int i = arg_start; i < argc; ++i) {
-        std::string a = argv[i];
+    bool cli_ok = true;
+    std::string cli_err;
+    auto cli_fail = [&](const std::string& msg) {
+        if (cli_ok) { cli_ok = false; cli_err = msg; }
+    };
+    int arg_i = arg_start;
+    auto next_val = [&](const char* opt, std::string& out) -> bool {
+        if (arg_i + 1 >= argc) { cli_fail(std::string("missing value for ") + opt); return false; }
+        out = argv[++arg_i];
+        return true;
+    };
+    auto get_int = [&](const char* opt, int& dst, long long lo, long long hi) {
+        std::string v;
+        if (!next_val(opt, v)) return;
+        long long x = 0;
+        if (!ParseStrictLongLong(v, x) || x < lo || x > hi) {
+            cli_fail(std::string("invalid value for ") + opt + ": " + v);
+            return;
+        }
+        dst = int(x);
+    };
+    auto get_double = [&](const char* opt, double& dst) {
+        std::string v;
+        if (!next_val(opt, v)) return;
+        double x = 0.0;
+        if (!ParseStrictDouble(v, x)) {
+            cli_fail(std::string("invalid value for ") + opt + ": " + v);
+            return;
+        }
+        dst = x;
+    };
+    auto get_float = [&](const char* opt, float& dst) {
+        double x = 0.0;
+        get_double(opt, x);
+        if (cli_ok) dst = float(x);
+    };
+    auto get_string = [&](const char* opt, std::string& dst) {
+        std::string v;
+        if (next_val(opt, v)) dst = v;
+    };
+
+    for (; arg_i < argc; ++arg_i) {
+        const std::string a = argv[arg_i];
         if (a == "--help" || a == "-h") { PrintMainUsage(); return 0; }
         else if (a == "--bench") mode = "bench";
         else if (a == "--gtp") mode = "gtp";
@@ -6984,62 +7778,157 @@ int main(int argc, char** argv) {
         else if (a == "--gumbel-selfplay") mode = "gumbel-selfplay";
         else if (a == "--cpu") cpu_only = true;
         else if (a == "--full") full_probe = true;
-        else if (a == "--no-solver") { solver_empties = 0; wdl_empties = 0; mpc_empties = 0; solver_overridden = true; }
-        else if (a == "--board" && i + 1 < argc)          board_str = argv[++i];
-        else if (a == "--turn" && i + 1 < argc)           turn_str = argv[++i];
-        else if (a == "--human" && i + 1 < argc)          human_str = argv[++i];
-        else if (a == "--gumbel-sims" && i + 1 < argc)    gumbel_sims = std::atoi(argv[++i]);
-        else if (a == "--gumbel-top" && i + 1 < argc)     gumbel_top = std::atoi(argv[++i]);
-        else if (a == "--gumbel-cvisit" && i + 1 < argc)  gumbel_cvisit = std::atof(argv[++i]);
-        else if (a == "--gumbel-cscale" && i + 1 < argc)  gumbel_cscale = std::atof(argv[++i]);
-        else if (a == "--td-lambda" && i + 1 < argc)      td_lambda = std::atof(argv[++i]);
-        else if (a == "--precliff-ms" && i + 1 < argc)    precliff_ms = std::atof(argv[++i]);
-        else if (a == "--reuse-tree")                     reuse_tree = true;
-        else if (a == "--smart-time")                     smart_time = true;
-        else if (a == "--lcb")                            use_lcb = true;
-        else if (a == "--ab")                             use_ab = true;
-        else if (a == "--no-keep-gpu-warm")               keep_gpu_warm = false;
-        else if (a == "--equal-eg20")                     { open_ms = 12.0; mid_ms = 55.0; end_ms = 12.0; }
-        else if ((a == "--ckpt" || a == "-c") && i + 1 < argc) ckpt = argv[++i];
-        else if ((a == "--probe" || a == "--val") && i + 1 < argc) val_path = argv[++i];
-        else if (a == "--out" && i + 1 < argc)            sp_out = argv[++i];
-        else if (a == "--games" && i + 1 < argc)          sp_games = std::max(1, std::atoi(argv[++i]));
-        else if (a == "--full-sims" && i + 1 < argc)      sp_full_sims = std::atoi(argv[++i]);
-        else if (a == "--fast-sims" && i + 1 < argc)      sp_fast_sims = std::atoi(argv[++i]);
-        else if (a == "--full-prob" && i + 1 < argc)      sp_full_prob = std::atof(argv[++i]);
-        else if (a == "--exact-emp" && i + 1 < argc)      sp_exact_emp = std::atoi(argv[++i]);
-        else if (a == "--dir-alpha" && i + 1 < argc)      sp_dir_alpha = std::atof(argv[++i]);
-        else if (a == "--dir-eps" && i + 1 < argc)        sp_dir_eps = std::atof(argv[++i]);
-        else if (a == "--rand-open" && i + 1 < argc)      sp_rand_open = std::atoi(argv[++i]);
-        else if (a == "--vscale" && i + 1 < argc)         sp_vscale = std::atof(argv[++i]);
-        else if (a == "--seed" && i + 1 < argc)           sp_seed = uint32_t(std::atoi(argv[++i]));
-        else if (a == "--batch" && i + 1 < argc)          batch_size = std::atoi(argv[++i]);
-        else if (a == "--trees" && i + 1 < argc)          num_trees = std::atoi(argv[++i]);
-        else if (a == "--sel-sms" && i + 1 < argc)        sel_sms = std::atoi(argv[++i]);
-        else if (a == "--sel-wpb" && i + 1 < argc)        sel_wpb = std::atoi(argv[++i]);
-        else if (a == "--gsteps" && i + 1 < argc)         graph_steps = std::atoi(argv[++i]);
-        else if (a == "--sims" && i + 1 < argc)           max_sims = std::atoi(argv[++i]);
-        else if ((a == "--movetime" || a == "--time-ms") && i + 1 < argc) time_ms = std::atof(argv[++i]);
-        else if (a == "--open-ms" && i + 1 < argc)        open_ms = std::atof(argv[++i]);
-        else if (a == "--mid-ms" && i + 1 < argc)         mid_ms = std::atof(argv[++i]);
-        else if (a == "--late-mid-ms" && i + 1 < argc)    late_mid_ms = std::atof(argv[++i]);
-        else if (a == "--end-ms" && i + 1 < argc)         end_ms = std::atof(argv[++i]);
-        else if (a == "--cpuct" && i + 1 < argc)          c_puct = std::atof(argv[++i]);
-        else if (a == "--vl-weight" && i + 1 < argc)      vl_weight = std::atof(argv[++i]);
-        else if (a == "--fpu-red" && i + 1 < argc)        fpu_red = std::atof(argv[++i]);
-        else if (a == "--pol-temp" && i + 1 < argc)       pol_temp = std::atof(argv[++i]);
-        else if (a == "--mar-blend" && i + 1 < argc)      mar_blend = std::atof(argv[++i]);
-        else if (a == "--mar-scale" && i + 1 < argc)      mar_scale = std::atof(argv[++i]);
-        else if (a == "--solver-empties" && i + 1 < argc) { solver_empties = std::atoi(argv[++i]); solver_overridden = true; }
-        else if (a == "--wdl-empties" && i + 1 < argc)    { wdl_empties = std::atoi(argv[++i]); solver_overridden = true; }
-        else if (a == "--wdl-cap-frac" && i + 1 < argc)   wdl_cap_frac = std::atof(argv[++i]);
-        else if (a == "--mpc-empties" && i + 1 < argc)    { mpc_empties = std::atoi(argv[++i]); solver_overridden = true; }
-        else if (a == "--mpc-z" && i + 1 < argc)          mpc_z = std::atof(argv[++i]);
-        else if (a == "--solver-threads" && i + 1 < argc) solver_threads = std::atoi(argv[++i]);
+        else if (a == "--no-solver") {
+            solver_empties = 0; wdl_empties = 0; mpc_empties = 0;
+            solver_empties_set = wdl_empties_set = mpc_empties_set = true;
+        }
+        else if (a == "--board") get_string("--board", board_str);
+        else if (a == "--turn") get_string("--turn", turn_str);
+        else if (a == "--human") get_string("--human", human_str);
+        else if (a == "--gumbel-sims") get_int("--gumbel-sims", gumbel_sims, 1, 1000000);
+        else if (a == "--gumbel-top") get_int("--gumbel-top", gumbel_top, 1, 36);
+        else if (a == "--gumbel-cvisit") get_float("--gumbel-cvisit", gumbel_cvisit);
+        else if (a == "--gumbel-cscale") get_float("--gumbel-cscale", gumbel_cscale);
+        else if (a == "--td-lambda") get_float("--td-lambda", td_lambda);
+        else if (a == "--precliff-ms") get_double("--precliff-ms", precliff_ms);
+        else if (a == "--reuse-tree") reuse_tree = true;
+        else if (a == "--smart-time") smart_time = true;
+        else if (a == "--lcb") use_lcb = true;
+        else if (a == "--ab") use_ab = true;
+        else if (a == "--no-keep-gpu-warm") keep_gpu_warm = false;
+        else if (a == "--equal-eg20") { open_ms = 12.0; mid_ms = 55.0; end_ms = 12.0; }
+        else if (a == "--ckpt" || a == "-c") get_string("--ckpt", ckpt);
+        else if (a == "--probe" || a == "--val") get_string("--probe", val_path);
+        else if (a == "--out") get_string("--out", sp_out);
+        else if (a == "--games") get_int("--games", sp_games, 1, 1000000);
+        else if (a == "--full-sims") get_int("--full-sims", sp_full_sims, 16, 1000000);
+        else if (a == "--fast-sims") get_int("--fast-sims", sp_fast_sims, 1, 1000000);
+        else if (a == "--full-prob") get_float("--full-prob", sp_full_prob);
+        else if (a == "--exact-emp") get_int("--exact-emp", sp_exact_emp, 0, 16);
+        else if (a == "--dir-alpha") get_float("--dir-alpha", sp_dir_alpha);
+        else if (a == "--dir-eps") get_float("--dir-eps", sp_dir_eps);
+        else if (a == "--rand-open") get_int("--rand-open", sp_rand_open, 0, 60);
+        else if (a == "--vscale") get_float("--vscale", sp_vscale);
+        else if (a == "--seed") {
+            std::string v;
+            if (next_val("--seed", v)) {
+                long long x = 0;
+                if (!ParseStrictLongLong(v, x)) cli_fail("invalid value for --seed: " + v);
+                else if (x < 0 || x > 4294967295LL) cli_fail("--seed must be in [0, 4294967295]");
+                else sp_seed = uint32_t(x);
+            }
+        }
+        else if (a == "--batch") get_int("--batch", batch_size, 1, kMaxBatch);
+        else if (a == "--trees") get_int("--trees", num_trees, 1, kMaxTrees);
+        else if (a == "--sel-sms") get_int("--sel-sms", sel_sms, 1, 128);
+        else if (a == "--sel-wpb") get_int("--sel-wpb", sel_wpb, 0, 16);
+        else if (a == "--gsteps") get_int("--gsteps", graph_steps, 1, 1024);
+        else if (a == "--sims" || a == "--max-sims") get_int("--sims", max_sims, 0, 2000000000LL);
+        else if (a == "--movetime" || a == "--time-ms") get_double("--movetime", time_ms);
+        else if (a == "--open-ms") get_double("--open-ms", open_ms);
+        else if (a == "--mid-ms") get_double("--mid-ms", mid_ms);
+        else if (a == "--late-mid-ms") get_double("--late-mid-ms", late_mid_ms);
+        else if (a == "--end-ms") get_double("--end-ms", end_ms);
+        else if (a == "--cpuct") get_float("--cpuct", c_puct);
+        else if (a == "--vl-weight") get_float("--vl-weight", vl_weight);
+        else if (a == "--fpu-red") get_float("--fpu-red", fpu_red);
+        else if (a == "--pol-temp") get_float("--pol-temp", pol_temp);
+        else if (a == "--mar-blend") get_float("--mar-blend", mar_blend);
+        else if (a == "--mar-scale") get_float("--mar-scale", mar_scale);
+        else if (a == "--solver-empties") {
+            get_int("--solver-empties", solver_empties, 0, 60);
+            if (cli_ok) solver_empties_set = true;
+        }
+        else if (a == "--wdl-empties") {
+            get_int("--wdl-empties", wdl_empties, 0, 60);
+            if (cli_ok) wdl_empties_set = true;
+        }
+        else if (a == "--wdl-cap-frac") get_double("--wdl-cap-frac", wdl_cap_frac);
+        else if (a == "--mpc-empties") {
+            get_int("--mpc-empties", mpc_empties, 0, 60);
+            if (cli_ok) mpc_empties_set = true;
+        }
+        else if (a == "--mpc-z") get_float("--mpc-z", mpc_z);
+        else if (a == "--solver-threads") get_int("--solver-threads", solver_threads, 1, 256);
+        else if (!a.empty() && a[0] == '-') cli_fail("unknown option: " + a);
+        else cli_fail("unexpected argument: " + a);
+        if (!cli_ok) break;
+    }
+    auto is_ms_or_sentinel = [](double v) {
+        return std::isfinite(v) && (v == -1.0 || (v > 0.0 && v <= 1e7));
+    };
+    if (cli_ok) {
+        if (batch_size < num_trees) cli_fail("--batch must be >= --trees");
+        else if (!(std::isfinite(time_ms) && time_ms > 0.0 && time_ms <= 1e7)) cli_fail("--movetime must be finite and > 0");
+        else if (!is_ms_or_sentinel(open_ms) || !is_ms_or_sentinel(mid_ms) ||
+                 !is_ms_or_sentinel(late_mid_ms) || !is_ms_or_sentinel(precliff_ms) ||
+                 !is_ms_or_sentinel(end_ms)) cli_fail("stage clock ms must be > 0 and finite, or -1 (disabled)");
+        else if (!(std::isfinite(wdl_cap_frac) && (wdl_cap_frac == -1.0 || (wdl_cap_frac > 0.0 && wdl_cap_frac <= 10.0))))
+            cli_fail("--wdl-cap-frac must be > 0 and <= 10 (or -1 for default)");
+        else if (!(std::isfinite(c_puct) && c_puct >= 0.0f)) cli_fail("--cpuct must be finite and >= 0");
+        else if (!(std::isfinite(vl_weight) && vl_weight >= 0.0f)) cli_fail("--vl-weight must be finite and >= 0");
+        else if (!std::isfinite(fpu_red)) cli_fail("--fpu-red must be finite");
+        else if (!(std::isfinite(pol_temp) && pol_temp > 0.0f)) cli_fail("--pol-temp must be finite and > 0");
+        else if (!(std::isfinite(mar_scale) && mar_scale > 0.0f)) cli_fail("--mar-scale must be finite and > 0");
+        else if (!(std::isfinite(mar_blend) && mar_blend >= 0.0f && mar_blend <= 1.0f)) cli_fail("--mar-blend must be in [0,1]");
+        else if (!(std::isfinite(mpc_z) && mpc_z >= 0.0f)) cli_fail("--mpc-z must be finite and >= 0");
+        else if (!(std::isfinite(gumbel_cvisit) && gumbel_cvisit > 0.0f)) cli_fail("--gumbel-cvisit must be > 0");
+        else if (!(std::isfinite(gumbel_cscale) && gumbel_cscale > 0.0f)) cli_fail("--gumbel-cscale must be > 0");
+        else if (!(std::isfinite(td_lambda) && td_lambda >= 0.0f && td_lambda <= 1.0f)) cli_fail("--td-lambda must be in [0,1]");
+        else if (!(std::isfinite(sp_full_prob) && sp_full_prob > 0.0f && sp_full_prob <= 1.0f)) cli_fail("--full-prob must be in (0,1]");
+        else if (!(std::isfinite(sp_dir_alpha) && sp_dir_alpha > 0.0f)) cli_fail("--dir-alpha must be > 0");
+        else if (!(std::isfinite(sp_dir_eps) && sp_dir_eps >= 0.0f && sp_dir_eps <= 1.0f)) cli_fail("--dir-eps must be in [0,1]");
+        else if (!(std::isfinite(sp_vscale) && sp_vscale > 0.0f)) cli_fail("--vscale must be > 0");
+        else {
+            std::string tl = turn_str;
+            for (char& c : tl) c = char(std::tolower((unsigned char)c));
+            if (!(tl == "b" || tl == "black" || tl == "w" || tl == "white" || tl == "o"))
+                cli_fail("--turn must be B or W");
+            std::string hl = human_str;
+            for (char& c : hl) c = char(std::tolower((unsigned char)c));
+            if (cli_ok && !(hl == "b" || hl == "black" || hl == "w" || hl == "white"))
+                cli_fail("--human must be black or white");
+        }
+        if (cli_ok) {
+            static const char* const kModes[] = {
+                "play", "bench", "eval", "selfplay", "test", "verify-solver",
+                "gumbel-selfplay", "gtp"
+            };
+            bool mode_ok = false;
+            for (const char* m : kModes) if (mode == m) { mode_ok = true; break; }
+            if (!mode_ok) cli_fail("unknown mode: " + mode);
+        }
+        if (cli_ok && cpu_only) {
+            const bool cpu_mode = (mode == "test" || mode == "eval" || mode == "play" ||
+                                   mode == "selfplay" || mode == "verify-solver");
+            if (!cpu_mode) cli_fail("--cpu is not supported for mode '" + mode + "'");
+        }
+        if (cli_ok && use_ab && mode != "gtp") cli_fail("--ab is only supported with gtp mode");
+        if (cli_ok && mode == "gumbel-selfplay" && sp_out.empty())
+            cli_fail("--gumbel-selfplay requires --out <path.azb>");
+    }
+    if (!cli_ok) {
+        std::fprintf(stderr, "Error: %s\n", cli_err.c_str());
+        return 1;
     }
     if (mode.empty()) { PrintMainUsage(); return 0; }
-    if (mode == "gtp" && !solver_overridden) { solver_empties = 0; wdl_empties = 0; mpc_empties = 0; }
+    if (mode == "gtp") {
+        // GTP defaults disable all solver thresholds unless explicitly requested.
+        if (!solver_empties_set) solver_empties = 0;
+        if (!wdl_empties_set)    wdl_empties = 0;
+        if (!mpc_empties_set)    mpc_empties = 0;
+    }
+    {
+        // Canonicalize validated turn/human tokens so all mode paths agree.
+        std::string tl = turn_str;
+        for (char& c : tl) c = char(std::tolower((unsigned char)c));
+        turn_str = (tl == "w" || tl == "white" || tl == "o") ? "W" : "B";
+        std::string hl = human_str;
+        for (char& c : hl) c = char(std::tolower((unsigned char)c));
+        human_str = (hl == "w" || hl == "white") ? "white" : "black";
+    }
 
+    try {
     // =========================================================================
     // STRICT ZERO-CUDA CPU PATHS (NEVER call InitMarsGeoTables / cudaMalloc!)
     // =========================================================================
@@ -7086,13 +7975,22 @@ int main(int argc, char** argv) {
                 int wmv_p = sol_par.SolveWdlBestMove(s, wdl_p);
                 ++total_chk;
                 if (sc_p != sc_ref) ++wrong_sc;
-                Othello8State after = s.Apply(mv_p);
-                if (-ExactEndgameSolver::RefMinimax(after.my, after.opp, -65, 65, false) != sc_ref) ++wrong_mv;
+                const uint64_t test_leg = s.LegalMask();
+                if (mv_p >= 0 && mv_p < 64 && (test_leg & (1ULL << mv_p))) {
+                    Othello8State after = s.Apply(mv_p);
+                    if (-ExactEndgameSolver::RefMinimax(after.my, after.opp, -65, 65, false) != sc_ref) ++wrong_mv;
+                } else {
+                    ++wrong_mv;
+                }
                 const int ref_wdl = (sc_ref > 0) ? 1 : ((sc_ref < 0) ? -1 : 0);
-                Othello8State wafter = s.Apply(wmv_p);
-                int wsc = -ExactEndgameSolver::RefMinimax(wafter.my, wafter.opp, -65, 65, false);
-                int wwdl = (wsc > 0) ? 1 : ((wsc < 0) ? -1 : 0);
-                if (wdl_p != ref_wdl || wwdl != ref_wdl) ++wrong_wdl;
+                if (wmv_p >= 0 && wmv_p < 64 && (test_leg & (1ULL << wmv_p))) {
+                    Othello8State wafter = s.Apply(wmv_p);
+                    int wsc = -ExactEndgameSolver::RefMinimax(wafter.my, wafter.opp, -65, 65, false);
+                    int wwdl = (wsc > 0) ? 1 : ((wsc < 0) ? -1 : 0);
+                    if (wdl_p != ref_wdl || wwdl != ref_wdl) ++wrong_wdl;
+                } else {
+                    ++wrong_wdl;
+                }
             }
         }
         std::printf("  [Soundness vs Exact Minimax] Checked %d boards (8-14 emp): wrong_score=%d wrong_move=%d wrong_wdl=%d [%s]\n",
@@ -7113,6 +8011,7 @@ int main(int argc, char** argv) {
         cm.Load(ckpt);
         const bool blk = !(turn_str == "W" || turn_str == "w" || turn_str == "white" || turn_str == "O");
         Othello8State s = board_str.empty() ? Othello8State::Initial() : ParseBoard64(board_str, blk);
+        if (board_str.empty() && !blk) { std::swap(s.my, s.opp); s.black_to_move = false; }
         float mar = 0.0f, logits[65]{};
         marsv4::cpu::CpuV4Model::DumpTap tap{nullptr, nullptr, nullptr, nullptr, nullptr, &mar, logits};
         const auto t0 = std::chrono::steady_clock::now();
@@ -7146,20 +8045,37 @@ int main(int argc, char** argv) {
             uint64_t leg = s.LegalMask();
             if (!leg) return -1;
             if (__builtin_popcountll(leg) == 1) { note = "forced"; return __builtin_ctzll(leg); }
+            bool exact_timed_out = false;
+            int known_mv = -1;
             if (solver && s.EmptyCount() <= solver_empties) {
                 int sc = 0;
-                int mv = solver->SolveBestMove(s, sc);
-                out_v = std::tanh(float(sc) / 8.5f);
-                out_mar = float(sc);
-                note = "exact(" + std::to_string(sc) + "d)";
-                return mv;
+                bool timed_out = false;
+                const double budget_ms = (std::isfinite(time_ms) && time_ms > 0.0) ? time_ms : 50.0;
+                int mv = solver->SolveBestMove(s, sc, nullptr, nullptr, budget_ms, &timed_out);
+                if (mv >= 0 && mv < 64 && (leg & (1ULL << mv))) known_mv = mv;
+                if (!timed_out && known_mv >= 0) {
+                    out_v = std::tanh(float(sc) / 8.5f);
+                    out_mar = float(sc);
+                    note = "exact(" + std::to_string(sc) + "d)";
+                    return known_mv;
+                }
+                exact_timed_out = timed_out;
             }
+            // Timed-out exact solve (or non-exact position): fall back to the
+            // CPU neural policy/value, keeping the solver's best known legal
+            // move as a last-resort legal fallback.
             float mar = 0.0f;
             marsv4::cpu::CpuV4Model::DumpTap tap{nullptr, nullptr, nullptr, nullptr, nullptr, &mar, nullptr};
             auto pv = cm.Eval(s, 1.0f, &tap);
-            out_v = pv.value; out_mar = 64.0f * mar; note = "cpu-nn";
+            out_v = pv.value; out_mar = 64.0f * mar;
+            note = exact_timed_out ? "cpu-nn(exact-timeout)" : "cpu-nn";
             int bsq = -1; float bp = -1.0f;
             while (leg) { int sq = __builtin_ctzll(leg); leg &= leg - 1; if (pv.probs[size_t(sq)] > bp) { bp = pv.probs[size_t(sq)]; bsq = sq; } }
+            if (bsq < 0) {
+                const uint64_t fresh_leg = s.LegalMask();
+                bsq = (known_mv >= 0 && known_mv < 64 && (fresh_leg & (1ULL << known_mv)))
+                    ? known_mv : __builtin_ctzll(fresh_leg);
+            }
             return bsq;
         };
         if (mode == "selfplay") {
@@ -7170,8 +8086,12 @@ int main(int argc, char** argv) {
                 int plies = 0;
                 auto t0 = std::chrono::steady_clock::now();
                 while (!s.IsTerminal()) {
+                    const uint64_t leg = s.LegalMask();
+                    if (!leg) { s = s.Apply(-1); ++plies; continue; }
                     float v = 0, m = 0; std::string note;
                     int mv = pick_cpu(s, v, m, note);
+                    if (mv < 0 || mv >= 64 || !(leg & (1ULL << mv)))
+                        mv = __builtin_ctzll(leg);
                     s = s.Apply(mv); ++plies;
                 }
                 double ms = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -7203,6 +8123,8 @@ int main(int argc, char** argv) {
                 auto t0 = std::chrono::steady_clock::now();
                 int mv = pick_cpu(s, v, mar, note);
                 double ms = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (mv < 0 || mv >= 64 || !(leg & (1ULL << mv)))
+                    mv = __builtin_ctzll(leg);
                 std::printf("Mars v4 plays %s [%s] | val=%+.3f (margin %+.1fd) | %.2f ms\n",
                             SquareToCoord(mv).c_str(), note.c_str(), v, mar, ms);
                 s = s.Apply(mv); last_sq = mv;
@@ -7224,35 +8146,20 @@ int main(int argc, char** argv) {
         bool ok = RunDeterministicCpuTests(ckpt, val_path, full_probe, solver_threads);
         marsv4::cpu::CpuV4Model cm;
         cm.Load(ckpt);
-        auto val = LoadTier1(val_path);
-        const int n_chk = std::min<int>(32, int(val.size()));
-        std::vector<uint64_t> hm(n_chk), ho(n_chk);
-        for (int i = 0; i < n_chk; ++i) { hm[i] = val[i].my; ho[i] = val[i].opp; }
-        std::vector<float> glgs(size_t(n_chk) * 65), gvs(n_chk);
-        eng.EvalBatchRaw(hm.data(), ho.data(), n_chk, glgs.data(), gvs.data());
-        double max_dv = 0.0, mean_dv = 0.0;
-        int top1_match = 0;
-        for (int i = 0; i < n_chk; ++i) {
-            Othello8State st; st.my = hm[i]; st.opp = ho[i]; st.black_to_move = true;
-            float clgs[65]{};
-            marsv4::cpu::CpuV4Model::DumpTap tap{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, clgs};
-            auto cpv = cm.Eval(st, 1.0f, &tap);
-            const double dv = std::fabs(double(gvs[i]) - double(cpv.value));
-            max_dv = std::max(max_dv, dv);
-            mean_dv += dv;
-            const uint64_t leg = st.LegalMask();
-            int cg = -1, cc = -1; float bg = -1e30f, bc = -1e30f;
-            for (int sq = 0; sq < 64; ++sq) if (leg & (1ULL << sq)) {
-                if (glgs[size_t(i) * 65 + sq] > bg) { bg = glgs[size_t(i) * 65 + sq]; cg = sq; }
-                if (clgs[sq] > bc) { bc = clgs[sq]; cc = sq; }
-            }
-            if (cg == cc) ++top1_match;
+        try {
+            auto val = LoadTier1(val_path);  // fail closed: validates magic/version/size/EOF/finite
+            if (val.empty()) throw std::runtime_error("empty Tier1 probe");
+            const ProbeParityStats ps = CheckGpuCpuParity(val, eng, cm);
+            const bool g_ok = ps.pass;
+            std::printf("  [GPU-vs-CPU PTX Parity      ] n=%d legal=%d Top1=%d/%d | mean|dV|=%.2e max|dV|=%.2e mean|dLogit|=%.2e max|dLogit|=%.2e -> [%s]\n",
+                        ps.n, ps.legal_boards, ps.top1_match, ps.legal_boards,
+                        ps.mean_dv, ps.max_dv, ps.mean_dl, ps.max_dl,
+                        g_ok ? "PASS" : "FAIL");
+            ok = ok && g_ok;
+        } catch (const std::exception& e) {
+            std::printf("  [GPU-vs-CPU PTX Parity      ] n=0 FAILED (probe error: %s)\n", e.what());
+            ok = false;
         }
-        mean_dv /= double(std::max(1, n_chk));
-        const bool g_ok = (max_dv < 0.02 && top1_match >= n_chk - 1);
-        std::printf("  [GPU-vs-CPU PTX Parity      ] n=%d Top1=%d/%d | mean|dV|=%.2e max|dV|=%.2e -> [%s]\n",
-                    n_chk, top1_match, n_chk, mean_dv, max_dv, g_ok ? "PASS" : "FAIL");
-        ok = ok && g_ok;
         std::printf("=====================================================================================================\n");
         std::printf("TEST RESULT (CPU + GPU): %s\n", ok ? "ALL PASS" : "FAILED");
         return ok ? 0 : 1;
@@ -7261,10 +8168,11 @@ int main(int argc, char** argv) {
     if (mode == "eval") {
         const bool blk = !(turn_str == "W" || turn_str == "w" || turn_str == "white" || turn_str == "O");
         Othello8State s = board_str.empty() ? Othello8State::Initial() : ParseBoard64(board_str, blk);
+        if (board_str.empty() && !blk) { std::swap(s.my, s.opp); s.black_to_move = false; }
         // Warmup CUDA Graph once so reported timing reflects live search speed
         (void)eng.Search(s, 32, 0.0, false);
         eng.ClearCache();
-        auto r = eng.Search(s, max_sims, max_sims > 0 ? 0.0 : time_ms, false, use_lcb);
+        auto r = eng.Search(s, max_sims, max_sims > 0 ? 0.0 : time_ms, false, use_lcb, smart_time);
         std::printf("%s", FormatOthello8BoardAscii(s).c_str());
         std::printf("Engine: Mars v4 128-SM PTX GPU-MCTS (B=%d) | %d sims in %.2f ms (%.1f K sims/s)\n",
                     batch_size, r.sims, r.ms, r.sims / std::max(1e-6, r.ms));
@@ -7315,36 +8223,69 @@ int main(int argc, char** argv) {
                 s = s.Apply(mv); last_sq = mv;
             } else {
                 const int emp = s.EmptyCount();
-                int mv = -1;
+                const double move_budget_ms = time_ms;
+                int mv = -1, known_mv = -1;
                 bool solved = false;
+                double spent_ms = 0.0;
                 if (solver && emp <= solver_empties) {
                     auto t0 = std::chrono::steady_clock::now();
+                    bool timed_out = false;
                     int sc = 0;
-                    mv = solver->SolveBestMove(s, sc);
-                    double ms = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                    std::printf("Mars v4 plays %s [EXACT SOLVER] | score=%+d discs | %.2f ms\n",
-                                SquareToCoord(mv).c_str(), sc, ms);
-                    solved = true;
-                } else if (solver && emp <= wdl_empties) {
-                    auto t0 = std::chrono::steady_clock::now();
-                    int wdl = 0;
-                    int wmv = solver->SolveWdlBestMove(s, wdl, nullptr, time_ms);
-                    double ms = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                    if (wdl >= 0) {
-                        mv = wmv;
-                        std::printf("Mars v4 plays %s [EXACT WDL=%s] | %.2f ms\n",
-                                    SquareToCoord(mv).c_str(), wdl > 0 ? "PROVEN WIN" : "PROVEN DRAW", ms);
+                    int smv = solver->SolveBestMove(s, sc, nullptr, nullptr, move_budget_ms, &timed_out);
+                    const double ms = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    spent_ms += ms;
+                    if (smv >= 0 && smv < 64 && (leg & (1ULL << smv))) known_mv = smv;
+                    if (!timed_out && known_mv >= 0) {
+                        mv = known_mv;
+                        std::printf("Mars v4 plays %s [EXACT SOLVER] | score=%+d discs | %.2f ms\n",
+                                    SquareToCoord(mv).c_str(), sc, ms);
                         solved = true;
                     }
                 }
-                if (!solved) {
-                    auto r = eng.Search(s, max_sims, max_sims > 0 ? 0.0 : time_ms, reuse_tree, use_lcb);
-                    mv = r.best_move;
-                    std::printf("Mars v4 plays %s | val=%+.3f (win %.1f%%, margin %+.1fd) | %d sims in %.1f ms (%.1f K/s) | PV: %s\n",
-                                SquareToCoord(mv).c_str(), r.root_q, 50.0 * (1.0 + r.root_q),
-                                EstDiscMarginFromQ(r.root_q), r.sims, r.ms, r.sims / std::max(1e-6, r.ms),
-                                FormatPv(r.pv_moves, r.pv_len).c_str());
+                if (!solved && solver && emp <= wdl_empties) {
+                    const double rem_budget = std::max(0.0, move_budget_ms - spent_ms);
+                    if (rem_budget > 0.0) {
+                        auto t0 = std::chrono::steady_clock::now();
+                        int wdl = 0;
+                        int wmv = solver->SolveWdlBestMove(s, wdl, nullptr, rem_budget);
+                        const double ms = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                        spent_ms += ms;
+                        if (wdl >= 0 && wmv >= 0 && wmv < 64 && (leg & (1ULL << wmv))) {
+                            mv = wmv;
+                            std::printf("Mars v4 plays %s [EXACT WDL=%s] | %.2f ms\n",
+                                        SquareToCoord(mv).c_str(), wdl > 0 ? "PROVEN WIN" : "PROVEN DRAW", ms);
+                            solved = true;
+                        }
+                    }
                 }
+                if (!solved) {
+                    const double rem_ms = std::max(0.0, move_budget_ms - spent_ms);
+                    const bool sim_limited = (max_sims > 0);
+                    if (!sim_limited && rem_ms <= 0.0) {
+                        mv = (known_mv >= 0 && known_mv < 64 && (leg & (1ULL << known_mv)))
+                            ? known_mv : __builtin_ctzll(leg);
+                        std::printf("Mars v4 plays %s (clock exhausted; best known legal)\n", SquareToCoord(mv).c_str());
+                    } else {
+                        const double search_budget_ms = sim_limited ? 0.0 : rem_ms;
+                        const double min_mv = sim_limited ? 0.0
+                            : std::max(0.5, std::min(rem_ms, std::max(7.0, 0.34 * rem_ms)));
+                        const double max_mv = sim_limited ? 0.0
+                            : ((emp >= 46) ? (1.40 * rem_ms) : (2.10 * rem_ms));
+                        auto r = eng.Search(s, max_sims, search_budget_ms, reuse_tree, use_lcb, smart_time,
+                                            min_mv, max_mv, nullptr);
+                        mv = r.best_move;
+                        if (mv < 0 || mv >= 64 || !(leg & (1ULL << mv)))
+                            mv = (known_mv >= 0 && known_mv < 64 && (leg & (1ULL << known_mv)))
+                                ? known_mv : __builtin_ctzll(leg);
+                        std::printf("Mars v4 plays %s | val=%+.3f (win %.1f%%, margin %+.1fd) | %d sims in %.1f ms (%.1f K/s) | PV: %s\n",
+                                    SquareToCoord(mv).c_str(), r.root_q, 50.0 * (1.0 + r.root_q),
+                                    EstDiscMarginFromQ(r.root_q), r.sims, r.ms, r.sims / std::max(1e-6, r.ms),
+                                    FormatPv(r.pv_moves, r.pv_len).c_str());
+                    }
+                }
+                if (mv < 0 || mv >= 64 || !(leg & (1ULL << mv)))
+                    mv = (known_mv >= 0 && known_mv < 64 && (leg & (1ULL << known_mv)))
+                        ? known_mv : __builtin_ctzll(leg);
                 s = s.Apply(mv); last_sq = mv;
             }
         }
@@ -7378,10 +8319,13 @@ int main(int argc, char** argv) {
                 uint64_t leg = s.LegalMask();
                 if (!leg) { s = s.Apply(-1); continue; }
                 if (__builtin_popcountll(leg) == 1) { s = s.Apply(__builtin_ctzll(leg)); ++plies; continue; }
-                auto r = eng.Search(s, max_sims, max_sims > 0 ? 0.0 : time_ms, false, use_lcb);
+                auto r = eng.Search(s, max_sims, max_sims > 0 ? 0.0 : time_ms, false, use_lcb, smart_time);
                 tot_sims += uint64_t(r.sims);
                 tot_ms += r.ms;
-                s = s.Apply(r.best_move);
+                int mv = r.best_move;
+                if (mv < 0 || mv >= 64 || !(leg & (1ULL << mv)))
+                    mv = __builtin_ctzll(leg);
+                s = s.Apply(mv);
                 ++plies;
             }
             std::printf("Self-Play Game %d/%d [open: %s]: Black(X) %2d - %2d White(O) | %2d moves | %.1f K sims/s (%.1f ms/mv)\n",
@@ -7404,6 +8348,7 @@ int main(int argc, char** argv) {
         cm.Load(ckpt);
 
         auto val = LoadTier1(val_path);
+        if (val.empty()) throw std::runtime_error("Empty Tier1 probe");
         const int N = int(val.size());
         std::vector<uint64_t> hm(N), ho(N);
         for (int i = 0; i < N; ++i) { hm[i] = val[i].my; ho[i] = val[i].opp; }
@@ -7412,9 +8357,16 @@ int main(int argc, char** argv) {
         eng.EvalBatchRaw(hm.data(), ho.data(), N, lgs.data(), vs.data());
         int leg_ok = 0, t1 = 0, nr = 0, vs_ok = 0, vn = 0;
         double mae = 0;
+        ProbeParityStats ps;
+        ps.n = N;
+        double sum_pdv = 0.0, sum_pdl = 0.0;
+        int pdl_cnt = 0;
+        bool pfinite = true;
         for (int i = 0; i < N; ++i) {
             const auto& sm = val[i];
             const float* lg = &lgs[size_t(i) * 65];
+            if (!std::isfinite(vs[i])) pfinite = false;
+            for (int q = 0; q < 65; ++q) if (!std::isfinite(lg[q])) pfinite = false;
             const uint64_t leg = LegalMovesBitboard(sm.my, sm.opp);
             int rtop = int(std::max_element(lg, lg + 65) - lg);
             if (leg ? (rtop < 64 && (leg & (1ULL << rtop))) : (rtop == 64)) ++leg_ok;
@@ -7424,29 +8376,39 @@ int main(int argc, char** argv) {
             if (bsq >= 0 && (sm.near_mask & (1ULL << bsq))) ++nr;
             mae += std::fabs(double(vs[i]) - sm.value);
             if (std::fabs(sm.value) >= 0.15) { ++vn; if ((vs[i] > 0) == (sm.value > 0)) ++vs_ok; }
-        }
 
-        // GPU-vs-CPU parity on 64 probe boards
-        const int n_par = std::min(64, N);
-        double par_max_dv = 0.0, par_mean_dv = 0.0;
-        int par_t1 = 0;
-        for (int i = 0; i < n_par; ++i) {
-            Othello8State st; st.my = hm[i]; st.opp = ho[i]; st.black_to_move = true;
+            // Strict all-board GPU-vs-CPU parity, reusing already-computed GPU outputs.
+            Othello8State st; st.my = sm.my; st.opp = sm.opp; st.black_to_move = true; st.passed_last = false;
             float clgs[65]{};
             marsv4::cpu::CpuV4Model::DumpTap tap{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, clgs};
             auto cpv = cm.Eval(st, 1.0f, &tap);
+            if (!std::isfinite(cpv.value)) pfinite = false;
+            for (int q = 0; q < 65; ++q) if (!std::isfinite(clgs[q])) pfinite = false;
             const double dv = std::fabs(double(vs[i]) - double(cpv.value));
-            par_max_dv = std::max(par_max_dv, dv);
-            par_mean_dv += dv;
-            const uint64_t leg = st.LegalMask();
-            int cg = -1, cc = -1; float bg = -1e30f, bc = -1e30f;
-            for (int sq = 0; sq < 64; ++sq) if (leg & (1ULL << sq)) {
-                if (lgs[size_t(i) * 65 + sq] > bg) { bg = lgs[size_t(i) * 65 + sq]; cg = sq; }
-                if (clgs[sq] > bc) { bc = clgs[sq]; cc = sq; }
+            ps.max_dv = std::max(ps.max_dv, dv);
+            sum_pdv += dv;
+            for (int q = 0; q < 65; ++q) {
+                const double dl = std::fabs(double(lg[q]) - double(clgs[q]));
+                ps.max_dl = std::max(ps.max_dl, dl);
+                sum_pdl += dl;
+                ++pdl_cnt;
             }
-            if (cg == cc) ++par_t1;
+            if (leg != 0ULL) {
+                ++ps.legal_boards;
+                int cg = bsq, cc = -1;
+                float bc = -1e30f;
+                for (int sq = 0; sq < 64; ++sq) if ((leg & (1ULL << sq)) && clgs[sq] > bc) { bc = clgs[sq]; cc = sq; }
+                if (cg == cc && cg >= 0) ++ps.top1_match;
+            }
         }
-        par_mean_dv /= double(std::max(1, n_par));
+        ps.mean_dv = (N > 0) ? (sum_pdv / double(N)) : 0.0;
+        ps.mean_dl = (pdl_cnt > 0) ? (sum_pdl / double(pdl_cnt)) : 0.0;
+        ps.finite = pfinite;
+        ps.pass = pfinite && (ps.legal_boards > 0) &&
+                  (ps.top1_match * 100 >= 99 * ps.legal_boards) &&
+                  ps.max_dv <= 0.02 && ps.mean_dv <= 0.01 &&
+                  ps.max_dl <= 0.5 && ps.mean_dl <= 0.1;
+        if (N <= 0) ps.pass = false;
 
         std::printf("=====================================================================================================\n");
         std::printf("MARS v4 [%s | Spec %d | %d params = %.2f KB Q1.15 / %.2f KB INT8] (B=%d, K=%d+%d+Km%d)\n",
@@ -7455,13 +8417,17 @@ int main(int argc, char** argv) {
                     batch_size, eng.W.K1, eng.W.K2, eng.W.Km);
         std::printf("  [FP16-PTX Probe %3d] Leg=%5.1f%% Top1=%5.1f%% Near=%5.1f%% | ValS=%5.1f%% MAE=%.4f\n",
                     N, 100.0 * leg_ok / N, 100.0 * t1 / N, 100.0 * nr / N, 100.0 * vs_ok / std::max(1, vn), mae / N);
-        std::printf("  [GPU-vs-CPU Parity ] n=%2d Top1=%2d/%2d | mean|dV|=%.2e max|dV|=%.2e\n",
-                    n_par, par_t1, n_par, par_mean_dv, par_max_dv);
+        std::printf("  [GPU-vs-CPU Parity ] n=%d legal=%d Top1=%d/%d | mean|dV|=%.2e max|dV|=%.2e mean|dLogit|=%.2e max|dLogit|=%.2e -> [%s]\n",
+                    ps.n, ps.legal_boards, ps.top1_match, ps.legal_boards,
+                    ps.mean_dv, ps.max_dv, ps.mean_dl, ps.max_dl, ps.pass ? "PASS" : "FAIL");
+        if (!ps.pass) return 1;
 
         cudaEvent_t ev0, ev1; cudaEventCreate(&ev0); cudaEventCreate(&ev1);
-        CUDA_CHECK(cudaMemcpy(eng.T.batch_my,  hm.data(), size_t(batch_size) * 8, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(eng.T.batch_opp, ho.data(), size_t(batch_size) * 8, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(eng.T.batch_n,   &batch_size, 4, cudaMemcpyHostToDevice));
+        const int bench_B = std::min(eng.max_B, N);
+        if (bench_B <= 0) throw std::runtime_error("Empty benchmark batch");
+        CUDA_CHECK(cudaMemcpy(eng.T.batch_my,  hm.data(), size_t(bench_B) * 8, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(eng.T.batch_opp, ho.data(), size_t(bench_B) * 8, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(eng.T.batch_n,   &bench_B, 4, cudaMemcpyHostToDevice));
         eng.EnqueueMarsForward(eng.stream);
         CUDA_CHECK(cudaStreamSynchronize(eng.stream));
         cudaEventRecord(ev0, eng.stream);
@@ -7493,8 +8459,8 @@ int main(int argc, char** argv) {
         const float t_vc   = time_k([&]{ k_mars_vcycle_fused_ptx<<<vc_grid, 64, 0, eng.stream>>>(eng.d_Scur, eng.d_leg_my, eng.T.batch_n, eng.W.d_rmat_vc, eng.W.d_rmat, eng.W.d_wvc, eng.W.d_com_vc, eng.W.d_gam_vc, eng.d_Sout); });
         const float t_ro   = time_k([&]{ eng.LaunchMacroReadout(eng.stream, eng.d_Scur); });
         const int Kt = eng.W.K1 + eng.W.K2;
-        std::printf("  [PTX TensorCore Fwd] B=%3d: %.3f ms/batch (%.1f K bd/s!) | L0=%.3f AxS0=%.3f %d*Attn=%.3f %d*React=%.3f VC=%.3f RO=%.3f ms\n",
-                    batch_size, fwd_ms, double(batch_size) / fwd_ms, t_l0, t_axs0, Kt, Kt * t_attn, Kt, Kt * t_reac, t_vc, t_ro);
+        std::printf("  [FP16-PTX Fwd] B=%3d: %.3f ms/batch (%.1f K bd/s!) | L0=%.3f AxS0=%.3f %d*Attn=%.3f %d*React=%.3f VC=%.3f RO=%.3f ms\n",
+                    bench_B, fwd_ms, double(bench_B) / fwd_ms, t_l0, t_axs0, Kt, Kt * t_attn, Kt, Kt * t_reac, t_vc, t_ro);
 
         Othello8State mid = Othello8State::Initial();
         std::mt19937 rng(777u);
@@ -7549,150 +8515,327 @@ int main(int argc, char** argv) {
             return mid_ms;
         };
 
+        auto gtp_ok = [](const std::string& body) {
+            if (body.empty()) std::printf("= \n\n");
+            else std::printf("= %s\n\n", body.c_str());
+            std::fflush(stdout);
+        };
+        auto gtp_err = [](const std::string& msg) {
+            std::printf("? %s\n\n", msg.c_str());
+            std::fflush(stdout);
+        };
+
         double time_bank_ms = 0.0;
         std::string line;
-        while (std::getline(std::cin, line)) {
-            std::istringstream iss(line);
-            std::string cmd;
-            if (!(iss >> cmd)) continue;
-            if (cmd == "clear_board") {
-                s = Othello8State::Initial(); time_bank_ms = 0.0;
-                std::printf("= \n\n"); std::fflush(stdout);
-            } else if (cmd == "set_bb") {
-                std::string hs_my, hs_opp; iss >> hs_my >> hs_opp;
-                s.my  = std::stoull(hs_my, nullptr, 16);
-                s.opp = std::stoull(hs_opp, nullptr, 16);
-                s.black_to_move = true; time_bank_ms = 0.0;
-                std::printf("= \n\n"); std::fflush(stdout);
-            } else if (cmd == "play") {
-                std::string col, mvs; iss >> col >> mvs;
-                int mv = -1;
-                if (mvs != "pass" && mvs != "PASS" && mvs.size() >= 2)
-                    mv = (mvs[1] - '1') * 8 + ((mvs[0] | 32) - 'a');
-                s = s.Apply(mv);
-                std::printf("= \n\n"); std::fflush(stdout);
-            } else if (cmd == "genmove") {
-                const uint64_t leg = s.LegalMask();
-                if (!leg) { s = s.Apply(-1); std::printf("= pass\n\n"); std::fflush(stdout); }
-                else if (__builtin_popcountll(leg) == 1) {
-                    const int mv = __builtin_ctzll(leg);
-                    s = s.Apply(mv);
-                    std::printf("= %c%d\n\n", char('a' + (mv & 7)), 1 + (mv >> 3));
-                    std::fflush(stdout);
-                } else {
-                    const int emp = s.EmptyCount();
-                    int mv = -1;
-                    bool solved = false;
-                    double wdl_spent_ms = 0.0;
-                    if (solver && emp <= solver_empties) {
-                        const float* prio = nullptr;
-                        const float* cvals = nullptr;
-                        if (emp >= 15) {
-                            eng.h_fb_my[0] = s.my; eng.h_fb_opp[0] = s.opp;
-                            int nc = 0; uint64_t r = leg;
-                            while (r) {
-                                const int sq = __builtin_ctzll(r); r &= r - 1;
-                                const uint64_t fl = ExactEndgameSolver::FlipsAvx2(s.my, s.opp, sq);
-                                eng.h_fb_my[1 + nc]  = s.opp & ~fl;
-                                eng.h_fb_opp[1 + nc] = s.my | (1ULL << sq) | fl;
-                                ++nc;
+        bool quit = false;
+        while (!quit && std::getline(std::cin, line)) {
+            try {
+                const size_t hash_pos = line.find('#');
+                if (hash_pos != std::string::npos) line.erase(hash_pos);
+                std::istringstream iss(line);
+                std::string cmd;
+                if (!(iss >> cmd)) continue;
+                if (cmd == "protocol_version") {
+                    gtp_ok("2");
+                } else if (cmd == "name") {
+                    gtp_ok("MarsMV4");
+                } else if (cmd == "version") {
+                    gtp_ok("4.0");
+                } else if (cmd == "list_commands") {
+                    gtp_ok(GtpCommandListText());
+                } else if (cmd == "known_command") {
+                    std::string c;
+                    if (!(iss >> c)) gtp_err("syntax error: known_command <command>");
+                    else gtp_ok(IsKnownGtpCommand(c) ? "true" : "false");
+                } else if (cmd == "boardsize") {
+                    std::string tok;
+                    long long n = 0;
+                    if (!(iss >> tok) || !ParseStrictLongLong(tok, n)) {
+                        gtp_err("syntax error: boardsize <n>");
+                    } else if (n != 8) {
+                        gtp_err("unacceptable boardsize");
+                    } else {
+                        s = Othello8State::Initial();
+                        time_bank_ms = 0.0;
+                        gtp_ok("");
+                    }
+                } else if (cmd == "clear_board") {
+                    s = Othello8State::Initial();
+                    time_bank_ms = 0.0;
+                    gtp_ok("");
+                } else if (cmd == "showboard") {
+                    std::string bd = FormatOthello8BoardAscii(s);
+                    while (!bd.empty() && bd.back() == '\n') bd.pop_back();
+                    gtp_ok(bd);
+                } else if (cmd == "time_settings") {
+                    std::string a1, a2, a3, extra;
+                    double v1 = 0.0, v2 = 0.0, v3 = 0.0;
+                    const bool ok_parse = (iss >> a1 >> a2 >> a3) && !(iss >> extra) &&
+                        ParseStrictDouble(a1, v1) && ParseStrictDouble(a2, v2) && ParseStrictDouble(a3, v3) &&
+                        v1 >= 0.0 && v2 >= 0.0 && v3 >= 0.0;
+                    if (!ok_parse) gtp_err("syntax error: time_settings <main> <byo> <stones>");
+                    else gtp_ok("");
+                } else if (cmd == "set_bb") {
+                    std::string hs_my, hs_opp, col_tok, extra;
+                    uint64_t my = 0, opp = 0;
+                    bool blk = true;
+                    bool ok_parse = (iss >> hs_my >> hs_opp) &&
+                                    ParseStrictHexU64(hs_my, my) &&
+                                    ParseStrictHexU64(hs_opp, opp);
+                    if (ok_parse) {
+                        if (iss >> col_tok) {
+                            if (!ParseGtpColor(col_tok, blk)) ok_parse = false;
+                            if (iss >> extra) ok_parse = false;
+                        }
+                    }
+                    if (!ok_parse) {
+                        gtp_err("syntax error: set_bb <my_hex> <opp_hex> [B|W]");
+                    } else if ((my & opp) != 0ULL) {
+                        gtp_err("illegal board: overlapping masks");
+                    } else if ((my | opp) == 0ULL) {
+                        gtp_err("illegal board: empty position");
+                    } else {
+                        s.my = my; s.opp = opp; s.black_to_move = blk; s.passed_last = false;
+                        time_bank_ms = 0.0;
+                        gtp_ok("");
+                    }
+                } else if (cmd == "play") {
+                    std::string col, mvs;
+                    bool blk = true;
+                    if (!(iss >> col >> mvs)) {
+                        gtp_err("syntax error: play <color> <move>");
+                    } else if (!ParseGtpColor(col, blk)) {
+                        gtp_err("illegal move");
+                    } else if (blk != s.black_to_move) {
+                        gtp_err("illegal move");
+                    } else {
+                        const int sq = CoordToSquare(mvs);
+                        const uint64_t leg = s.LegalMask();
+                        if (sq == -1) {
+                            if (s.IsTerminal() || leg != 0ULL) {
+                                gtp_err("illegal move");
+                            } else {
+                                s = s.Apply(-1);
+                                gtp_ok("");
                             }
-                            eng.EvalBatchFast(1 + nc);
-                            prio = eng.h_fb_logits; cvals = eng.h_fb_val + 1;
-                            last_gpu_t = std::chrono::steady_clock::now();
+                        } else if (sq < 0 || sq >= 64) {
+                            gtp_err("illegal move");
+                        } else if (!(leg & (1ULL << sq))) {
+                            gtp_err("illegal move");
+                        } else {
+                            s = s.Apply(sq);
+                            gtp_ok("");
                         }
-                        int sc = 0;
-                        mv = solver->SolveBestMove(s, sc, prio, cvals);
-                        solved = true;
-                    } else if (solver && (emp <= wdl_empties || emp <= mpc_empties)) {
-                        const float use_z = (emp <= wdl_empties) ? 0.0f : mpc_z;
-                        eng.h_fb_my[0] = s.my; eng.h_fb_opp[0] = s.opp;
-                        int nc = 0; int c_sq[36]; uint64_t c_my[36], c_opp[36]; uint64_t r = leg;
-                        while (r) {
-                            const int sq = __builtin_ctzll(r); r &= r - 1;
-                            const uint64_t fl = ExactEndgameSolver::FlipsAvx2(s.my, s.opp, sq);
-                            c_sq[nc] = sq; c_my[nc] = s.opp & ~fl; c_opp[nc] = s.my | (1ULL << sq) | fl;
-                            eng.h_fb_my[1 + nc] = c_my[nc]; eng.h_fb_opp[1 + nc] = c_opp[nc];
-                            ++nc;
-                        }
-                        eng.EvalBatchFast(1 + nc);
-                        float root_lgs[65], root_cvals[36];
-                        std::memcpy(root_lgs, eng.h_fb_logits, sizeof(root_lgs));
-                        for (int k = 0; k < nc; ++k) root_cvals[k] = eng.h_fb_val[1 + k];
-                        float ply1_vals[64][64];
-                        const float (*p1_ptr)[64] = nullptr;
-                        if (emp >= 20) {
-                            for (int i = 0; i < 64; ++i) for (int j = 0; j < 64; ++j) ply1_vals[i][j] = -2.0f;
-                            int ord[36]; std::iota(ord, ord + nc, 0);
-                            std::sort(ord, ord + nc, [&](int a, int b){ return root_cvals[a] < root_cvals[b]; });
-                            int ng = 0; int g_psq[128], g_rsq[128];
-                            const int max_g = std::min(eng.max_B, 128);
-                            for (int oi = 0; oi < nc && ng < max_g; ++oi) {
-                                const int k = ord[oi];
-                                uint64_t rleg = ExactEndgameSolver::LegalMovesAvx2(c_my[k], c_opp[k]);
-                                while (rleg && ng < max_g) {
-                                    const int rsq = __builtin_ctzll(rleg); rleg &= rleg - 1;
-                                    const uint64_t rfl = ExactEndgameSolver::FlipsAvx2(c_my[k], c_opp[k], rsq);
-                                    eng.h_fb_my[ng] = c_opp[k] & ~rfl; eng.h_fb_opp[ng] = c_my[k] | (1ULL << rsq) | rfl;
-                                    g_psq[ng] = c_sq[k]; g_rsq[ng] = rsq; ++ng;
+                    }
+                } else if (cmd == "genmove") {
+                    std::string col;
+                    bool blk = true;
+                    if (!(iss >> col)) {
+                        gtp_err("syntax error: genmove <color>");
+                    } else if (!ParseGtpColor(col, blk)) {
+                        gtp_err("illegal move");
+                    } else if (blk != s.black_to_move) {
+                        gtp_err("illegal move");
+                    } else {
+                        const uint64_t leg = s.LegalMask();
+                        if (!leg) {
+                            if (!s.IsTerminal()) s = s.Apply(-1);
+                            time_bank_ms = 0.0;
+                            gtp_ok("pass");
+                        } else if (__builtin_popcountll(leg) == 1) {
+                            const int mv = __builtin_ctzll(leg);
+                            s = s.Apply(mv);
+                            gtp_ok(SquareToCoord(mv));
+                        } else {
+                            const int emp = s.EmptyCount();
+                            const double move_budget_ms = std::max(0.01, budget_for_emp(emp));
+                            int mv = -1, known_mv = -1;
+                            bool solved = false;
+                            double solver_spent_ms = 0.0;
+                            auto elapsed_from = [](std::chrono::steady_clock::time_point t0) {
+                                return 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                            };
+
+                            if (solver && emp <= solver_empties) {
+                                const auto t_solver = std::chrono::steady_clock::now();
+                                const float* prio = nullptr;
+                                const float* cvals = nullptr;
+                                std::vector<float> seed_lgs, seed_vals;
+                                if (emp >= 15) {
+                                    int nc = 0;
+                                    uint64_t sm[kMaxMoves + 1], so[kMaxMoves + 1];
+                                    sm[0] = s.my; so[0] = s.opp;
+                                    uint64_t r = leg;
+                                    while (r && nc < kMaxMoves) {
+                                        const int sq = __builtin_ctzll(r); r &= r - 1;
+                                        const uint64_t fl = ExactEndgameSolver::FlipsAvx2(s.my, s.opp, sq);
+                                        sm[1 + nc] = s.opp & ~fl;
+                                        so[1 + nc] = s.my | (1ULL << sq) | fl;
+                                        ++nc;
+                                    }
+                                    const int total = 1 + nc;
+                                    seed_lgs.assign(size_t(total) * 65, 0.0f);
+                                    seed_vals.assign(size_t(total), 0.0f);
+                                    eng.EvalBatchRaw(sm, so, total, seed_lgs.data(), seed_vals.data());
+                                    prio = seed_lgs.data();
+                                    cvals = seed_vals.data() + 1;
+                                    last_gpu_t = std::chrono::steady_clock::now();
+                                }
+                                const double pre_ms = elapsed_from(t_solver);
+                                const double solver_timeout = std::max(0.0, move_budget_ms - pre_ms);
+                                bool timed_out = false;
+                                int sc = 0;
+                                int smv = -1;
+                                if (solver_timeout > 0.0) {
+                                    smv = solver->SolveBestMove(s, sc, prio, cvals, solver_timeout, &timed_out);
+                                } else {
+                                    timed_out = true;
+                                }
+                                solver_spent_ms = elapsed_from(t_solver);
+                                if (smv >= 0 && smv < 64 && (leg & (1ULL << smv))) known_mv = smv;
+                                if (!timed_out && known_mv >= 0) { mv = known_mv; solved = true; }
+                            }
+                            const double budget_before_wdl = move_budget_ms - solver_spent_ms;
+                            if (!solved && solver && (emp <= wdl_empties || emp <= mpc_empties) &&
+                                budget_before_wdl > 0.0) {
+                                const auto t_solver = std::chrono::steady_clock::now();
+                                const float use_z = (emp <= wdl_empties) ? 0.0f : mpc_z;
+                                int nc = 0;
+                                int c_sq[36];
+                                uint64_t c_my[36], c_opp[36];
+                                uint64_t sm[kMaxMoves + 1], so[kMaxMoves + 1];
+                                sm[0] = s.my; so[0] = s.opp;
+                                uint64_t r = leg;
+                                while (r && nc < kMaxMoves) {
+                                    const int sq = __builtin_ctzll(r); r &= r - 1;
+                                    const uint64_t fl = ExactEndgameSolver::FlipsAvx2(s.my, s.opp, sq);
+                                    c_sq[nc] = sq;
+                                    c_my[nc] = s.opp & ~fl;
+                                    c_opp[nc] = s.my | (1ULL << sq) | fl;
+                                    sm[1 + nc] = c_my[nc]; so[1 + nc] = c_opp[nc];
+                                    ++nc;
+                                }
+                                const int total = 1 + nc;
+                                std::vector<float> lgs(size_t(total) * 65, 0.0f), vals(size_t(total), 0.0f);
+                                eng.EvalBatchRaw(sm, so, total, lgs.data(), vals.data());
+                                last_gpu_t = std::chrono::steady_clock::now();
+                                float root_lgs[65];
+                                std::memcpy(root_lgs, lgs.data(), sizeof(root_lgs));
+                                if (known_mv < 0) {
+                                    int prior_mv = -1; float prior_best = -1e30f;
+                                    for (int sq = 0; sq < 64; ++sq) {
+                                        if ((leg & (1ULL << sq)) && root_lgs[sq] > prior_best) {
+                                            prior_best = root_lgs[sq]; prior_mv = sq;
+                                        }
+                                    }
+                                    known_mv = prior_mv;
+                                }
+                                float root_cvals[36];
+                                for (int k = 0; k < nc; ++k) root_cvals[k] = vals[1 + k];
+                                float ply1_vals[64][64];
+                                const float (*p1_ptr)[64] = nullptr;
+                                if (emp >= 20) {
+                                    for (int i = 0; i < 64; ++i) for (int j = 0; j < 64; ++j) ply1_vals[i][j] = -2.0f;
+                                    int ord[36]; std::iota(ord, ord + nc, 0);
+                                    std::sort(ord, ord + nc, [&](int a, int b) { return root_cvals[a] < root_cvals[b]; });
+                                    int ng = 0; int g_psq[128], g_rsq[128];
+                                    const int max_g = std::min(eng.max_B, 128);
+                                    for (int oi = 0; oi < nc && ng < max_g; ++oi) {
+                                        const int k = ord[oi];
+                                        uint64_t rleg = ExactEndgameSolver::LegalMovesAvx2(c_my[k], c_opp[k]);
+                                        while (rleg && ng < max_g) {
+                                            const int rsq = __builtin_ctzll(rleg); rleg &= rleg - 1;
+                                            const uint64_t rfl = ExactEndgameSolver::FlipsAvx2(c_my[k], c_opp[k], rsq);
+                                            eng.h_fb_my[ng] = c_opp[k] & ~rfl;
+                                            eng.h_fb_opp[ng] = c_my[k] | (1ULL << rsq) | rfl;
+                                            g_psq[ng] = c_sq[k]; g_rsq[ng] = rsq; ++ng;
+                                        }
+                                    }
+                                    if (ng > 0) {
+                                        eng.EvalBatchFast(ng);
+                                        for (int g = 0; g < ng; ++g) ply1_vals[g_psq[g]][g_rsq[g]] = eng.h_fb_val[g];
+                                        p1_ptr = ply1_vals;
+                                    }
+                                }
+                                last_gpu_t = std::chrono::steady_clock::now();
+                                const double pre_ms = elapsed_from(t_solver);
+                                const double remaining = budget_before_wdl - pre_ms;
+                                if (remaining > 0.0) {
+                                    double wdl_cap_ms = (wdl_cap_frac > 0.0)
+                                        ? ((mid_ms > 0.0) ? (wdl_cap_frac * mid_ms) : (wdl_cap_frac * time_ms))
+                                        : ((mid_ms > 0.0)
+                                            ? ((emp >= 24) ? std::min(65.0, 0.70 * mid_ms)
+                                              : (emp == 23) ? std::min(75.0, 0.85 * mid_ms)
+                                                            : std::min(90.0, 1.15 * mid_ms))
+                                            : time_ms);
+                                    if (!(std::isfinite(wdl_cap_ms) && wdl_cap_ms > 0.0)) wdl_cap_ms = remaining;
+                                    wdl_cap_ms = std::min(wdl_cap_ms, remaining);
+                                    int wdl = 0;
+                                    int wmv = solver->SolveWdlBestMove(s, wdl, root_lgs, wdl_cap_ms, root_cvals, p1_ptr, use_z);
+                                    if (wdl >= 0 && wmv >= 0 && wmv < 64 && (leg & (1ULL << wmv))) {
+                                        mv = wmv; known_mv = wmv; solved = true;
+                                    }
+                                }
+                                solver_spent_ms += elapsed_from(t_solver);
+                            }
+                            if (!solved) {
+                                // Solver time always reduces the remaining MCTS budget;
+                                // no hidden wdl_cap_frac condition and no 10ms floor that
+                                // can exceed the move clock. --sims N takes precedence over
+                                // movetime for MCTS exactly as in eval/selfplay.
+                                const double mv_ms = std::max(0.0, move_budget_ms - solver_spent_ms);
+                                const bool sim_limited = (max_sims > 0);
+                                if (!sim_limited && mv_ms <= 0.0) {
+                                    mv = (known_mv >= 0 && known_mv < 64 && (leg & (1ULL << known_mv)))
+                                        ? known_mv : __builtin_ctzll(leg);
+                                } else if (ab_engine) {
+                                    if (mv_ms <= 0.0) {
+                                        mv = (known_mv >= 0 && known_mv < 64 && (leg & (1ULL << known_mv)))
+                                            ? known_mv : __builtin_ctzll(leg);
+                                    } else {
+                                        mv = ab_engine->Search(s, mv_ms).best_move;
+                                        last_gpu_t = std::chrono::steady_clock::now();
+                                    }
+                                } else {
+                                    const double search_budget_ms = sim_limited ? 0.0 : mv_ms;
+                                    const double min_mv = sim_limited ? 0.0
+                                        : std::max(0.5, std::min(mv_ms, std::max(7.0, 0.34 * mv_ms)));
+                                    const double max_mv = sim_limited ? 0.0
+                                        : ((emp >= 46) ? (1.40 * mv_ms) : (2.10 * mv_ms));
+                                    mv = eng.Search(s, max_sims, search_budget_ms, reuse_tree, use_lcb,
+                                                    smart_time, min_mv, max_mv, &time_bank_ms).best_move;
+                                    last_gpu_t = std::chrono::steady_clock::now();
+                                }
+                            } else if (keep_gpu_warm) {
+                                auto now = std::chrono::steady_clock::now();
+                                if (std::chrono::duration<double, std::milli>(now - last_gpu_t).count() > 80.0) {
+                                    static const int kOne = 1;
+                                    static uint64_t s_wm = 0, s_wo = 0;
+                                    s_wm = s.my; s_wo = s.opp;
+                                    CUDA_CHECK(cudaMemcpyAsync(eng.T.batch_my, &s_wm, 8, cudaMemcpyHostToDevice, eng.stream));
+                                    CUDA_CHECK(cudaMemcpyAsync(eng.T.batch_opp, &s_wo, 8, cudaMemcpyHostToDevice, eng.stream));
+                                    CUDA_CHECK(cudaMemcpyAsync(eng.T.batch_n, &kOne, 4, cudaMemcpyHostToDevice, eng.stream));
+                                    eng.EnqueueMarsForward(eng.stream);
+                                    last_gpu_t = now;
                                 }
                             }
-                            if (ng > 0) {
-                                eng.EvalBatchFast(ng);
-                                for (int g = 0; g < ng; ++g) ply1_vals[g_psq[g]][g_rsq[g]] = eng.h_fb_val[g];
-                                p1_ptr = ply1_vals;
-                            }
-                        }
-                        last_gpu_t = std::chrono::steady_clock::now();
-                        int wdl = 0;
-                        const double wdl_cap_ms = (wdl_cap_frac > 0.0)
-                            ? ((mid_ms > 0.0) ? (wdl_cap_frac * mid_ms) : (wdl_cap_frac * time_ms))
-                            : ((mid_ms > 0.0)
-                                ? ((emp >= 24) ? std::min(65.0, 0.70 * mid_ms)
-                                  : (emp == 23) ? std::min(75.0, 0.85 * mid_ms)
-                                                : std::min(90.0, 1.15 * mid_ms))
-                                : time_ms);
-                        const auto tw0 = std::chrono::steady_clock::now();
-                        int wmv = solver->SolveWdlBestMove(s, wdl, root_lgs, wdl_cap_ms, root_cvals, p1_ptr, use_z);
-                        wdl_spent_ms = 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
-                        if (wdl >= 0) { mv = wmv; solved = true; }
-                    }
-                    if (!solved) {
-                        double mv_ms = budget_for_emp(emp);
-                        if (wdl_cap_frac > 0.0 && wdl_spent_ms > 0.0) {
-                            mv_ms = std::max(std::max(10.0, 0.25 * mv_ms), mv_ms - wdl_spent_ms);
-                        }
-                        if (ab_engine) {
-                            mv = ab_engine->Search(s, mv_ms).best_move;
-                        } else {
-                            const double min_mv = std::max(7.0, 0.34 * mv_ms);
-                            const double max_mv = (emp >= 46) ? (1.40 * mv_ms) : (2.10 * mv_ms);
-                            mv = eng.Search(s, max_sims, max_sims > 0 ? 0.0 : mv_ms, reuse_tree, use_lcb,
-                                            smart_time, min_mv, max_mv, &time_bank_ms).best_move;
-                        }
-                        last_gpu_t = std::chrono::steady_clock::now();
-                    } else if (keep_gpu_warm) {
-                        auto now = std::chrono::steady_clock::now();
-                        if (std::chrono::duration<double, std::milli>(now - last_gpu_t).count() > 80.0) {
-                            static const int kOne = 1;
-                            static uint64_t s_wm = 0, s_wo = 0;
-                            s_wm = s.my; s_wo = s.opp;
-                            CUDA_CHECK(cudaMemcpyAsync(eng.T.batch_my, &s_wm, 8, cudaMemcpyHostToDevice, eng.stream));
-                            CUDA_CHECK(cudaMemcpyAsync(eng.T.batch_opp, &s_wo, 8, cudaMemcpyHostToDevice, eng.stream));
-                            CUDA_CHECK(cudaMemcpyAsync(eng.T.batch_n, &kOne, 4, cudaMemcpyHostToDevice, eng.stream));
-                            eng.EnqueueMarsForward(eng.stream);
-                            last_gpu_t = now;
+                            if (mv < 0 || mv >= 64 || !(leg & (1ULL << mv)))
+                                mv = (known_mv >= 0 && known_mv < 64 && (leg & (1ULL << known_mv)))
+                                    ? known_mv : __builtin_ctzll(leg);
+                            s = s.Apply(mv);
+                            gtp_ok(SquareToCoord(mv));
                         }
                     }
-                    s = s.Apply(mv);
-                    std::printf("= %c%d\n\n", char('a' + (mv & 7)), 1 + (mv >> 3));
-                    std::fflush(stdout);
+                } else if (cmd == "quit") {
+                    gtp_ok("");
+                    quit = true;
+                } else {
+                    gtp_err("unknown command: " + cmd);
                 }
-            } else if (cmd == "quit") {
-                std::printf("= \n\n"); std::fflush(stdout);
-                return 0;
-            } else {
-                std::printf("= \n\n"); std::fflush(stdout);
+            } catch (const std::exception& e) {
+                gtp_err(std::string("error: ") + e.what());
+            } catch (...) {
+                gtp_err("error: unknown exception");
             }
         }
         return 0;
@@ -7700,4 +8843,11 @@ int main(int argc, char** argv) {
 
     PrintMainUsage();
     return 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Error: %s\n", e.what());
+        return 1;
+    } catch (...) {
+        std::fprintf(stderr, "Error: unknown exception\n");
+        return 1;
+    }
 }

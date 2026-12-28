@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+message: "If you use Mars v4 or its bundled artifacts, cite this repository using the metadata below and review LICENSE and NOTICE.md."
+title: "Mars v4: Native S2 Spinor Othello Engine and Trainer (Research Preview)"
+version: "2026-12-27"
+date-released: "2026-12-27"
+authors:
+  - name: "Mars v4 Authors"
+license: "LicenseRef-MITNC-1.0"
+keywords:
+  - "Othello"
+  - "Reversi"
+  - "S2 spinor"
+  - "game engine"
+  - "CUDA"
+  - "Metal"
+  - "research preview"
+  - "source-available"
+abstract: >-
+  Mars v4 is a source-available research preview of a compact 32,666-parameter
+  Othello engine and trainer with CUDA and Apple Silicon Metal backends, a
+  C++20 CPU reference, an exact/WDL endgame solver, and a CUDA trainer. The
+  repository artifact includes the source tree, the FP32 LOMG v11 checkpoint
+  weights/marsv4_champion.mars (130,680 bytes), four EGD4 and SOT8 data files
+  with documented label and split defects, audit and documentation files, and
+  release-hygiene scripts. Match, throughput, validation, and training metrics
+  are author-reported preliminary results without shipped logs or independent
+  verification; no quantized runtime ships. The license is custom
+  source-available MITNC-1.0 (not MIT, not OSI-approved), and third-party data
+  provenance for Egaroucid/Othello8-derived artifacts is undocumented and
+  requires legal review before redistribution.

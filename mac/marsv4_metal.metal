@@ -1,8 +1,26 @@
 // =============================================================================
-// Mars v4 — Apple Silicon Metal 3.1 Fused Compute Shaders
+// Mars v4 — Apple Silicon Metal GPU Shaders (MSL 3.0/3.1; macOS 13+ required)
 //   - 6 fused neural forward kernels (simdgroup_matrix 8x8 FP16/FP32 hardware MMA)
-//   - 6 GPU-resident unified-memory MCTS kernels
+//   - 7 GPU-resident unified-memory MCTS kernels
 //   - Zero-branch specialization via Metal function constants (H1/H2/H3/H4 specs)
+//   - Neural states/weights are stored in FP16 between kernels with FP32
+//     accumulators; this is a bounded-tolerance path, not bit-exact FP32.
+//   - MCTS synchronization protocol (MSL atomics are relaxed-only):
+//       * Node payloads are written, then fenced with
+//         simdgroup_barrier(mem_flags::mem_device), then published via relaxed
+//         atomic stores of t_child / t_node_state=2. Readers perform a relaxed
+//         load followed by simdgroup_barrier(mem_flags::mem_device) before
+//         touching node payload fields or edge priors.
+//       * Cache-hit expansion is never performed inside select; select enqueues
+//         immutable cache hits into ce_* queues and k_mcts_cache_expand_mtl
+//         mutates node payloads in a later, barrier-separated dispatch. Thus
+//         no simdgroup concurrently mutates plain t_node/t_edges payloads that
+//         another simdgroup can read.
+//       * Evaluation cache uses cache_lock states 0=empty, 1=writing,
+//         2=ready-published; writers fence before publishing 2 and readers fence
+//         between loading the lock and reading the immutable payload.
+//       * Host inserts memoryBarrierWithScope(MTLBarrierScopeBuffers) between
+//         the prep/select/forward/expand/cache-expand dispatches in one encoder.
 // =============================================================================
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
@@ -177,6 +195,7 @@ struct MctsCtrl {
     int          pv_len;
     int          pv_moves[8];
     MctsRootSnap snap;
+    atomic<int>  ce_n;      // queued cache-hit expansions for cache_expand dispatch
 };
 
 struct MctsSelectParams {
@@ -351,9 +370,12 @@ inline void d_gauge_links(ulong my_bb, ulong opp_bb, int sq,
     }
 }
 
+// MSL only exposes memory_order_relaxed. Callers order payload publication and
+// consumption with simdgroup/threadgroup barriers flagged mem_device.
 inline int mtl_cas_int(device atomic<int>* addr, int cmp, int val) {
     int expected = cmp;
-    while (!atomic_compare_exchange_weak_explicit(addr, &expected, val, memory_order_relaxed, memory_order_relaxed)) {
+    while (!atomic_compare_exchange_weak_explicit(addr, &expected, val,
+                                                  memory_order_relaxed, memory_order_relaxed)) {
         if (expected != cmp) return expected;
     }
     return cmp;
@@ -361,7 +383,8 @@ inline int mtl_cas_int(device atomic<int>* addr, int cmp, int val) {
 
 inline uint mtl_cas_uint(device atomic<uint>* addr, uint cmp, uint val) {
     uint expected = cmp;
-    while (!atomic_compare_exchange_weak_explicit(addr, &expected, val, memory_order_relaxed, memory_order_relaxed)) {
+    while (!atomic_compare_exchange_weak_explicit(addr, &expected, val,
+                                                  memory_order_relaxed, memory_order_relaxed)) {
         if (expected != cmp) return expected;
     }
     return cmp;
@@ -636,8 +659,8 @@ kernel void k_mars_axs0_both_mtl(
 // Kernel 3: Board-Outer Ultra-Low-Register Native half4 Flash-Attention!
 //   - Board-outer grid (b = bid / 24, h = bid % 24) -> coalesced S_in/gcode + constant div!
 //   - Native half4 FMA + native hardware half4 exp2 + minimal registers (<20 regs/thread!)
-//   - Streaming half4 SMEM loads from 384B s_Sx/y/z + tiny 8B threadgroup half s_wg[4]!
-// Launch: grid = B * 24, tg = 64 (392 bytes threadgroup memory -> MAX occupancy!)
+//   - Streaming half4 SMEM loads from 384B s_Sx/y/z + 64B half2 s_wg2[16] = 448 B!
+// Launch: grid = B * 24, tg = 64 (448 bytes threadgroup memory -> MAX occupancy!)
 // =============================================================================
 kernel void k_mars_attn_mtl(
     device const half4*     S_in      [[buffer(0)]],
@@ -764,7 +787,7 @@ kernel void k_mars_react_llg_mtl(
     device const float* com_m     = wf + wo.f_com_m[st];
     device const float* gam_m     = wf + wo.f_gam_m[st];
 
-    // Total threadgroup memory = 9216 + 2048 + 4096 + 768 = 16,128 B (< 16 KB -> 2x occupancy!)
+    // Total threadgroup memory = 9216 + 2048 + 4096 + 768 = 16,128 B (15.75 KiB -> 2x occupancy!)
     threadgroup half  s_Sm[64 * kD];       //  9.22 KB
     threadgroup half  s_ax_h[4][16 * 16];  //  2.05 KB
     union ReactWork {
@@ -1078,8 +1101,8 @@ kernel void k_mars_v4_macro_readout_mtl(
     const int mnorm_off    = has_std ? (9 * kD) : (6 * kD);
     const int val_feat     = mnorm_off + (has_mnorm ? kMnormDim : 0);
 
-    // Ultra-compact <= 15.8 KB threadgroup memory layout (2x GPU occupancy vs 30.6 KB!)
-    // Total: stA(9216) + s_pself(2568) + s_mreg_h(2304) + s_mraw_b(1024) + scalars(932) = 16,044 B < 16 KB!
+    // Ultra-compact <= 15.8 KiB threadgroup memory layout (2x GPU occupancy vs 30.6 KB!)
+    // Total: stA(9216) + s_pself(2568) + s_mreg_h(2304) + s_mraw_b(1024) + scalars(932) = 16,044 B (15.67 KiB)
     union StageA {
         half s_S[64 * kD];                               // 9,216 B (Phase 0..1a)
         struct {
@@ -1695,6 +1718,7 @@ inline void d_init_node_simd(
 {
     const size_t base = size_t(nid) * kMaxMoves;
     int nm = 0;
+    int state_init = 0;
     if (lane == 0) {
         t_my[nid] = m; t_opp[nid] = o;
         atomic_store_explicit(&t_node_n[nid], 0, memory_order_relaxed);
@@ -1704,7 +1728,6 @@ inline void d_init_node_simd(
         const ulong leg = d_legal_bb(m, o);
         if (leg != 0UL) {
             t_is_term[nid] = 0;
-            atomic_store_explicit(&t_node_state[nid], 0, memory_order_relaxed);
             int cnt = 0;
             ulong rem = leg;
             while (rem && cnt < kMaxMoves) {
@@ -1716,13 +1739,12 @@ inline void d_init_node_simd(
             nm = cnt;
         } else if (d_legal_bb(o, m) != 0UL) {
             t_is_term[nid] = 0;
-            atomic_store_explicit(&t_node_state[nid], 0, memory_order_relaxed);
             t_num_moves[nid] = 1;
             t_moves[base] = 64;
             nm = 1;
         } else {
             t_is_term[nid] = 1;
-            atomic_store_explicit(&t_node_state[nid], 2, memory_order_relaxed);
+            state_init = 2;
             t_num_moves[nid] = 0;
             const int diff = int(popcount(m)) - int(popcount(o));
             t_term_val[nid] = (diff > 0) ? 1.0f : ((diff < 0) ? -1.0f : 0.0f);
@@ -1745,6 +1767,13 @@ inline void d_init_node_simd(
         atomic_store_explicit(&t_edges[base + lane + 32].n, 0, memory_order_relaxed);
         atomic_store_explicit(&t_edges[base + lane + 32].vl, 0, memory_order_relaxed);
     }
+    // All node fields/edges are written by this simdgroup before the barrier;
+    // the relaxed state store (and the caller's relaxed child-pointer store for
+    // non-root nodes) is published after the device fence and consumed after a
+    // matching simdgroup_barrier(mem_flags::mem_device) in the reader.
+    simdgroup_barrier(mem_flags::mem_device);
+    if (lane == 0) atomic_store_explicit(&t_node_state[nid], state_init, memory_order_relaxed);
+    // Fence the relaxed state store before callers publish t_child / t_parent.
     simdgroup_barrier(mem_flags::mem_device);
 }
 
@@ -1755,12 +1784,19 @@ inline void d_expand_from_logits_simd(
 {
     const int nm = int(t_num_moves[nid]);
     const size_t base = size_t(nid) * kMaxMoves;
+    if (nm <= 0) {
+        if (lane == 0) t_node_v[nid] = val;
+        simdgroup_barrier(mem_flags::mem_device);
+        if (lane == 0) atomic_store_explicit(&t_node_state[nid], 2, memory_order_relaxed);
+        simdgroup_barrier(mem_flags::mem_device);
+        return;
+    }
     if (lane == 0) t_node_v[nid] = val;
-    if (nm <= 0) return;
     if (nm == 1) {
         if (lane == 0) t_edges[base].prior = 1.0f;
         simdgroup_barrier(mem_flags::mem_device);
         if (lane == 0) atomic_store_explicit(&t_node_state[nid], 2, memory_order_relaxed);
+        simdgroup_barrier(mem_flags::mem_device);
         return;
     }
     float v0 = -1e30f, v1 = -1e30f;
@@ -1775,7 +1811,10 @@ inline void d_expand_from_logits_simd(
     if (int(lane) < nm)      t_edges[base + lane].prior      = e0 * inv;
     if (int(lane) + 32 < nm) t_edges[base + lane + 32].prior = e1 * inv;
     simdgroup_barrier(mem_flags::mem_device);
+    // Publish state=2 only after the device fence so any simdgroup that loads
+    // state==2 and fences with mem_device sees t_node_v and all edge priors.
     if (lane == 0) atomic_store_explicit(&t_node_state[nid], 2, memory_order_relaxed);
+    simdgroup_barrier(mem_flags::mem_device);
 }
 
 kernel void k_mcts_reset_root_mtl(
@@ -1802,6 +1841,7 @@ kernel void k_mcts_reset_root_mtl(
         atomic_store_explicit(&ctrl->total_sims, 0, memory_order_relaxed);
         atomic_store_explicit(&ctrl->cache_hits, 0, memory_order_relaxed);
         atomic_store_explicit(&ctrl->batch_n, 0, memory_order_relaxed);
+        atomic_store_explicit(&ctrl->ce_n, 0, memory_order_relaxed);
         ctrl->batch_cnt = 0;
         ctrl->batch_sum = 0;
         atomic_store_explicit(&ctrl->done_flag, 0, memory_order_relaxed);
@@ -1844,7 +1884,10 @@ kernel void k_mcts_reset_root_mtl(
 
 kernel void k_mcts_prep_batch_mtl(device MctsCtrl* ctrl [[buffer(0)]], uint tid [[thread_index_in_threadgroup]]) {
     if (tid != 0) return;
+    // Host inserts memoryBarrierWithScope(MTLBarrierScopeBuffers) between the
+    // prep, select, forward, expand, and cache-expand dispatches in one encoder.
     atomic_store_explicit(&ctrl->batch_n, 0, memory_order_relaxed);
+    atomic_store_explicit(&ctrl->ce_n, 0, memory_order_relaxed);
     atomic_store_explicit(&ctrl->sel_tries, 0, memory_order_relaxed);
     if (atomic_load_explicit(&ctrl->done_flag, memory_order_relaxed)) return;
     const int ms = ctrl->max_sims;
@@ -1857,8 +1900,14 @@ kernel void k_mcts_prep_batch_mtl(device MctsCtrl* ctrl [[buffer(0)]], uint tid 
     }
 }
 
-// Single-Threadgroup Multi-SIMDgroup Coherent PUCT Selection (1 TG x 32 simdgroups = 1024 threads!)
-// All 32 simdgroups share device-coherent memory inside one threadgroup!
+// Single-Threadgroup Multi-SIMDgroup Coherent PUCT Selection
+// (host launches up to 16 simdgroups = 512 threads; s_pn/s_pe are sized for 16).
+// Cross-simdgroup visibility uses relaxed atomics + explicit device fences:
+//   - t_child / t_node_state stores occur after simdgroup_barrier(mem_device)
+//   - readers fence with simdgroup_barrier(mem_device) after the relaxed load
+//     and before touching node payload fields or edge priors
+//   - select never mutates tree payloads for cache hits; it only enqueues them
+//     into ce_* buffers for k_mcts_cache_expand_mtl in a later dispatch.
 kernel void k_mcts_select_mtl(
     device MctsCtrl*           ctrl        [[buffer(0)]],
     constant MctsSelectParams& sp          [[buffer(1)]],
@@ -1882,6 +1931,12 @@ kernel void k_mcts_select_mtl(
     device ulong*              batch_my    [[buffer(19)]],
     device ulong*              batch_opp   [[buffer(20)]],
     device const MctsEvalCacheEntry* cache [[buffer(21)]],
+    device atomic<uint>*       cache_lock  [[buffer(22)]],
+    device int*                ce_node     [[buffer(23)]],
+    device int*                ce_h        [[buffer(24)]],
+    device int*                ce_path_len [[buffer(25)]],
+    device int*                ce_path_node[[buffer(26)]],
+    device uchar*              ce_path_edge[[buffer(27)]],
     uint tid  [[thread_index_in_threadgroup]],
     uint wid  [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
@@ -1931,7 +1986,12 @@ kernel void k_mcts_select_mtl(
         int abort_flag = 0;
 
         while (depth < kMaxDepth) {
-            const int st = atomic_load_explicit(&t_node_state[cur], memory_order_relaxed);
+            // Uniform state load (lane 0 broadcasts) followed by a device fence so
+            // all lanes agree on loop control and see published payload/priors.
+            int st = 0;
+            if (lane == 0) st = atomic_load_explicit(&t_node_state[cur], memory_order_relaxed);
+            st = simd_shuffle(st, 0);
+            simdgroup_barrier(mem_flags::mem_device);
             if (st != 2 || t_is_term[cur]) break;
 
             const int nm     = int(t_num_moves[cur]);
@@ -2023,15 +2083,22 @@ kernel void k_mcts_select_mtl(
                 d_init_node_simd(t_my, t_opp, t_num_moves, t_is_term, t_node_state, t_moves, t_child,
                                  t_edges, t_node_n, t_node_done, t_node_w, t_node_v, t_term_val,
                                  nxt, nm_bb, no_bb, lane);
+                // Publish the fully initialized child node after d_init's device barrier.
                 if (lane == 0) atomic_store_explicit(&t_child[base + chosen], nxt, memory_order_relaxed);
-                simdgroup_barrier(mem_flags::mem_device);
             }
+            // Fence after loading/publishing nxt from t_child and before the next
+            // traversal iteration reads t_node_state[cur].
+            simdgroup_barrier(mem_flags::mem_device);
             cur = nxt;
             ++depth;
         }
 
-        int cache_hit_h = -1;
-        float cache_val = 0.0f;
+        int cache_probe = 0;
+        uint cache_probe_h = 0u;
+        uint cache_probe_lk = 0u;
+        // Device fence after traversal: orders relaxed child/state loads before
+        // reading terminal fields or the cache lock/payload below.
+        simdgroup_barrier(mem_flags::mem_device);
         if (lane == 0) {
             if (abort_flag) {
                 for (int d = depth - 1; d >= 0; --d) {
@@ -2059,30 +2126,11 @@ kernel void k_mcts_select_mtl(
                 if (prev == 0) {
                     const ulong lm = t_my[cur], lo = t_opp[cur];
                     const uint h = d_hash_board(lm, lo);
-                    if (cache[h].my == lm && cache[h].opp == lo && (lm | lo) != 0UL) {
-                        cache_hit_h = int(h);
-                        cache_val   = cache[h].val;
-                    } else {
-                        const int slot = atomic_fetch_add_explicit(&ctrl->batch_n, 1, memory_order_relaxed);
-                        if (slot < eff_B) {
-                            leaf_node[slot] = cur;
-                            path_len[slot]  = depth;
-                            for (int d = 0; d < depth; ++d) {
-                                path_node[slot * kMaxDepth + d] = p_nodes[d];
-                                path_edge[slot * kMaxDepth + d] = p_edges[d];
-                            }
-                            batch_my[slot]  = lm;
-                            batch_opp[slot] = lo;
-                        } else {
-                            atomic_fetch_add_explicit(&ctrl->batch_n, -1, memory_order_relaxed);
-                            atomic_store_explicit(&t_node_state[cur], 0, memory_order_relaxed);
-                            for (int d = depth - 1; d >= 0; --d) {
-                                const size_t eidx = size_t(p_nodes[d]) * kMaxMoves + p_edges[d];
-                                atomic_fetch_add_explicit(&t_edges[eidx].vl, -1, memory_order_relaxed);
-                                atomic_fetch_add_explicit(&t_node_n[p_nodes[d]], -1, memory_order_relaxed);
-                            }
-                        }
-                    }
+                    // Phase 1: load the cache lock state only; payload is read after
+                    // a simdgroup device fence executed by every lane.
+                    cache_probe = 1;
+                    cache_probe_h = h;
+                    cache_probe_lk = atomic_load_explicit(&cache_lock[h], memory_order_relaxed);
                 } else {
                     for (int d = depth - 1; d >= 0; --d) {
                         const size_t eidx = size_t(p_nodes[d]) * kMaxMoves + p_edges[d];
@@ -2092,27 +2140,51 @@ kernel void k_mcts_select_mtl(
                 }
             }
         }
-        cache_hit_h = simd_shuffle(cache_hit_h, 0);
-        if (cache_hit_h >= 0) {
-            cache_val = simd_shuffle(cache_val, 0);
-            d_expand_from_logits_simd(t_num_moves, t_moves, t_edges, t_node_v, t_node_state,
-                                      cur, cache[cache_hit_h].logits, cache_val, lane, sp.inv_pol_temp);
-            if (lane == 0) {
-                float v = cache_val;
-                atomic_fetch_add_explicit(&t_node_done[cur], 1, memory_order_relaxed);
-                atomic_fetch_add_explicit(&t_node_w[cur], v, memory_order_relaxed);
-                for (int d = depth - 1; d >= 0; --d) {
-                    v = -v;
-                    const int pn = p_nodes[d];
-                    const size_t eidx = size_t(pn) * kMaxMoves + p_edges[d];
-                    atomic_fetch_add_explicit(&t_edges[eidx].vl, -1, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&t_edges[eidx].n,   1, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&t_edges[eidx].w,   v, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&t_node_done[pn],   1, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&t_node_w[pn],      v, memory_order_relaxed);
+        cache_probe = simd_shuffle(cache_probe, 0);
+        cache_probe_h = simd_shuffle(cache_probe_h, 0);
+        cache_probe_lk = simd_shuffle(cache_probe_lk, 0);
+        // Fence between the relaxed cache-lock load and the immutable cache metadata
+        // read (cache-hit expansion itself is deferred to k_mcts_cache_expand_mtl).
+        simdgroup_barrier(mem_flags::mem_device);
+        if (lane == 0 && cache_probe) {
+            const ulong lm = t_my[cur], lo = t_opp[cur];
+            const uint h = cache_probe_h;
+            bool queued = false;
+            if (cache_probe_lk == 2u && cache[h].my == lm && cache[h].opp == lo && (lm | lo) != 0UL) {
+                const int ce_slot = atomic_fetch_add_explicit(&ctrl->ce_n, 1, memory_order_relaxed);
+                if (ce_slot < eff_B) {
+                    ce_node[ce_slot] = cur;
+                    ce_h[ce_slot] = int(h);
+                    ce_path_len[ce_slot] = depth;
+                    for (int d = 0; d < depth; ++d) {
+                        ce_path_node[ce_slot * kMaxDepth + d] = p_nodes[d];
+                        ce_path_edge[ce_slot * kMaxDepth + d] = p_edges[d];
+                    }
+                    queued = true;
+                } else {
+                    atomic_fetch_add_explicit(&ctrl->ce_n, -1, memory_order_relaxed);
                 }
-                atomic_fetch_add_explicit(&ctrl->total_sims, 1, memory_order_relaxed);
-                atomic_fetch_add_explicit(&ctrl->cache_hits, 1, memory_order_relaxed);
+            }
+            if (!queued) {
+                const int slot = atomic_fetch_add_explicit(&ctrl->batch_n, 1, memory_order_relaxed);
+                if (slot < eff_B) {
+                    leaf_node[slot] = cur;
+                    path_len[slot]  = depth;
+                    for (int d = 0; d < depth; ++d) {
+                        path_node[slot * kMaxDepth + d] = p_nodes[d];
+                        path_edge[slot * kMaxDepth + d] = p_edges[d];
+                    }
+                    batch_my[slot]  = lm;
+                    batch_opp[slot] = lo;
+                } else {
+                    atomic_fetch_add_explicit(&ctrl->batch_n, -1, memory_order_relaxed);
+                    atomic_store_explicit(&t_node_state[cur], 0, memory_order_relaxed);
+                    for (int d = depth - 1; d >= 0; --d) {
+                        const size_t eidx = size_t(p_nodes[d]) * kMaxMoves + p_edges[d];
+                        atomic_fetch_add_explicit(&t_edges[eidx].vl, -1, memory_order_relaxed);
+                        atomic_fetch_add_explicit(&t_node_n[p_nodes[d]], -1, memory_order_relaxed);
+                    }
+                }
             }
         }
     }
@@ -2153,19 +2225,32 @@ kernel void k_mcts_expand_backprop_mtl(
     const float val = d_val[b];
 
     threadgroup int s_got_lock;
-    const bool need_exp = (!t_is_term[nid] && atomic_load_explicit(&t_node_state[nid], memory_order_relaxed) == 1);
+    threadgroup int s_nid_state;
+    // Uniform state consume: lane 0 loads relaxed node_state, both barriers are
+    // executed by all 64 threads before reading t_is_term or node payload.
+    if (tid == 0) s_nid_state = atomic_load_explicit(&t_node_state[nid], memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device);
+    const int nid_state = s_nid_state;
+    const bool need_exp = (nid_state == 1) && !t_is_term[nid];
     if (need_exp) {
         const ulong lm = t_my[nid], lo = t_opp[nid];
         const uint h = d_hash_board(lm, lo);
+        // cache_lock: 0=empty, 1=writing (writer owns), 2=ready/immutable.
         if (tid == 0) s_got_lock = (mtl_cas_uint(&cache_lock[h], 0u, 1u) == 0u) ? 1 : 0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (s_got_lock) {
-            cache[h].logits[tid] = lg[tid];
-            if (tid == 0) { cache[h].logits[64] = lg[64]; cache[h].val = val; }
+            if (tid < 64) cache[h].logits[tid] = lg[tid];
+            if (tid == 0) {
+                cache[h].logits[64] = lg[64];
+                cache[h].val = val;
+                cache[h].my = lm;
+                cache[h].opp = lo;
+            }
             threadgroup_barrier(mem_flags::mem_device);
-            if (tid == 0) { cache[h].my = lm; cache[h].opp = lo; }
+            // Publish the complete immutable entry only after all writers finish.
+            if (tid == 0) atomic_store_explicit(&cache_lock[h], 2u, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_device);
-            if (tid == 0) atomic_store_explicit(&cache_lock[h], 0u, memory_order_relaxed);
         }
         if (tid < 32) {
             d_expand_from_logits_simd(t_num_moves, t_moves, t_edges, t_node_v, t_node_state,
@@ -2189,6 +2274,69 @@ kernel void k_mcts_expand_backprop_mtl(
             atomic_fetch_add_explicit(&t_node_w[pn],      v, memory_order_relaxed);
         }
         atomic_fetch_add_explicit(&ctrl->total_sims, 1, memory_order_relaxed);
+    }
+}
+
+// Deferred cache-hit expansion/backprop dispatch. Select only enqueues cache hits
+// into ce_* arrays; this separate barrier-separated dispatch mutates the node's
+// priors/node_v and backprops, so a node's plain payload is never concurrently
+// written while selectors can observe it.
+kernel void k_mcts_cache_expand_mtl(
+    device MctsCtrl* ctrl [[buffer(0)]],
+    constant MctsSelectParams& sp [[buffer(1)]],
+    device const uchar* t_num_moves [[buffer(2)]],
+    device const uchar* t_moves [[buffer(3)]],
+    device MctsEdge* t_edges [[buffer(4)]],
+    device atomic<int>* t_node_state [[buffer(5)]],
+    device atomic<int>* t_node_done [[buffer(6)]],
+    device atomic<float>* t_node_w [[buffer(7)]],
+    device float* t_node_v [[buffer(8)]],
+    device const int* ce_node [[buffer(9)]],
+    device const int* ce_h [[buffer(10)]],
+    device const int* ce_path_len [[buffer(11)]],
+    device const int* ce_path_node [[buffer(12)]],
+    device const uchar* ce_path_edge [[buffer(13)]],
+    device const MctsEvalCacheEntry* cache [[buffer(14)]],
+    device atomic<uint>* cache_lock [[buffer(15)]],
+    uint b [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const int n = atomic_load_explicit(&ctrl->ce_n, memory_order_relaxed);
+    if (int(b) >= n) return;
+    const int nid = ce_node[b];
+    const int h = ce_h[b];
+    threadgroup uint s_lk;
+    threadgroup int s_nid_state;
+    if (tid == 0) {
+        s_lk = atomic_load_explicit(&cache_lock[h], memory_order_relaxed);
+        s_nid_state = atomic_load_explicit(&t_node_state[nid], memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device);
+    if (s_lk != 2u || s_nid_state != 1) return;
+    const float val = cache[h].val;
+    if (tid < 32) {
+        d_expand_from_logits_simd(t_num_moves, t_moves, t_edges, t_node_v, t_node_state,
+                                  nid, cache[h].logits, val, tid, sp.inv_pol_temp);
+    }
+    if (tid == 32) {
+        const int plen = ce_path_len[b];
+        float v = val;
+        atomic_fetch_add_explicit(&t_node_done[nid], 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&t_node_w[nid], v, memory_order_relaxed);
+        for (int d = plen - 1; d >= 0; --d) {
+            v = -v;
+            const int pn = ce_path_node[b * kMaxDepth + d];
+            const int pe = int(ce_path_edge[b * kMaxDepth + d]);
+            const size_t eidx = size_t(pn) * kMaxMoves + pe;
+            atomic_fetch_add_explicit(&t_edges[eidx].vl, -1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&t_edges[eidx].n,   1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&t_edges[eidx].w,   v, memory_order_relaxed);
+            atomic_fetch_add_explicit(&t_node_done[pn],   1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&t_node_w[pn],      v, memory_order_relaxed);
+        }
+        atomic_fetch_add_explicit(&ctrl->total_sims, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&ctrl->cache_hits, 1, memory_order_relaxed);
     }
 }
 

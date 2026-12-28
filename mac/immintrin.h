@@ -6,6 +6,20 @@
 // x86-64 AVX2 / FMA / BMI2 intrinsics used by src/marsv4_cpu_ref.h and the
 // ExactEndgameSolver directly onto native ARM64 NEON 128-bit vector pairs,
 // without modifying any file in src/.
+//
+// Shim semantics that differ from x86-64 (kept exact for the counts/modes used
+// by the local models):
+//  - _mm256_round_ps: bits [1:0] select nearest-even/floor/ceil/trunc and bit 2
+//    (_MM_FROUND_CUR_DIRECTION) uses the current FPCR rounding mode via FRINTI;
+//    the exception-control bit (_MM_FROUND_NO_EXC) is accepted but FP status
+//    flags are not modeled.
+//  - _mm256_cvtps_epi32 always rounds to nearest-even (vcvtnq_s32_f32), while
+//    x86 VCVTPS2DQ follows MXCSR.RC; exact for integral inputs such as those
+//    produced by _mm256_round_ps.
+//  - _mm256_srlv_epi64 / _mm256_sllv_epi64 use ARM64 USHL, which takes the
+//    signed low byte of each count lane. Counts 0..63 match x86 exactly; counts
+//    >=64 can produce zero or wrap modulo 256 instead of x86's guaranteed zero
+//    for count >=64. Local callers only use shift counts <= 63.
 // =============================================================================
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
@@ -137,6 +151,15 @@ static inline __m256 _mm256_rsqrt_ps(__m256 a) {
 }
 
 static inline __m256 _mm256_round_ps(__m256 a, int mode) {
+    // x86 imm8 layout: bits [1:0] explicit rounding mode, bit 2
+    // (_MM_FROUND_CUR_DIRECTION) selects the current FP control word rounding
+    // mode, bit 3 (_MM_FROUND_NO_EXC) suppresses the inexact exception. Match
+    // all three rounding modes plus current-direction with NEON FRINTI
+    // (vrndiq_f32, rounds using FPCR without raising inexact). Exception status
+    // flags are not modeled by the shim.
+    if (mode & _MM_FROUND_CUR_DIRECTION) {
+        return {vrndiq_f32(a.lo), vrndiq_f32(a.hi)};
+    }
     switch (mode & 0x03) {
         case _MM_FROUND_TO_NEG_INF: return {vrndmq_f32(a.lo), vrndmq_f32(a.hi)};
         case _MM_FROUND_TO_POS_INF: return {vrndpq_f32(a.lo), vrndpq_f32(a.hi)};
@@ -152,6 +175,9 @@ static inline __m256 _mm256_castsi256_ps(__m256i a) {
     return {vreinterpretq_f32_s64(a.lo), vreinterpretq_f32_s64(a.hi)};
 }
 
+// NOTE: Always rounds to nearest-even (vcvtnq_s32_f32); x86 VCVTPS2DQ uses
+// MXCSR.RC instead. Exact for integral float inputs (e.g. after round_ps);
+// non-integral inputs can differ under a non-nearest MXCSR rounding mode.
 static inline __m256i _mm256_cvtps_epi32(__m256 a) {
     return {vreinterpretq_s64_s32(vcvtnq_s32_f32(a.lo)),
             vreinterpretq_s64_s32(vcvtnq_s32_f32(a.hi))};
@@ -219,6 +245,16 @@ static inline __m256i _mm256_cmpeq_epi64(__m256i a, __m256i b) {
             vreinterpretq_s64_u64(vceqq_s64(a.hi, b.hi))};
 }
 
+// ARM64 USHL reads the signed low byte of each count lane:
+//   - counts 0..63: identical to x86 VPSLLVQ / VPSRLVQ;
+//   - counts 64..192: zero, like x86;
+//   - counts >=193: USHL can reverse shift direction or wrap modulo 256
+//     (e.g. srlv count 255 becomes a left shift by 1, count 256 becomes a
+//     shift by 0 and returns the input) instead of x86's guaranteed zero for
+//     any count >= 64.
+// The solver only passes constant counts <= 63 (1, 2, 7, 8, 9, 14, 16, 18);
+// callers needing exact x86 behavior for arbitrary counts must clamp/mask
+// counts to 0..63 and select zero when the original count exceeds 63.
 static inline __m256i _mm256_sllv_epi64(__m256i a, __m256i cnt) {
     return {vreinterpretq_s64_u64(vshlq_u64(vreinterpretq_u64_s64(a.lo), cnt.lo)),
             vreinterpretq_s64_u64(vshlq_u64(vreinterpretq_u64_s64(a.hi), cnt.hi))};

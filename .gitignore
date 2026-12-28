@@ -1,2 +1,42 @@
-# OS metadata
+# OS / editor metadata
 .DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Build outputs: compiled executables, objects, libraries, debug info
+/marsv4
+/marsv4_cpu
+/marsv4_engine.o
+/marsv4_train.o
+/mac/marsv4_metal
+/mac/marsv4_cpu
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.d
+*.dSYM/
+/build/
+/dist/
+
+# Generated shader source include
+/mac/marsv4_metal_src.inc
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Logs, temporary files, self-play data, and retrained checkpoints
+*.log
+*.tmp
+*.ckpt
+/samples.azb
+*.azb
+/weights/retrained*.mars
+/weights/smoke.mars
+/weights/*_best.mars

@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu:
+    name: CPU build and tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CXX: ${{ matrix.cxx }}
+      OPENMP: ${{ matrix.openmp }}
+      NATIVE_ARCH: "0"
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cxx: g++
+            openmp: "1"
+          - os: macos-latest
+            cxx: clang++
+            openmp: "0"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ make
+      - name: Build pure-CPU reference
+        run: make cpu
+      - name: Run full CPU verification suite
+        run: make test-cpu
+      - name: Audit dataset if audit tool is present
+        run: |
+          if [ -f tools/audit_dataset.py ]; then
+            python3 -B tools/audit_dataset.py
+          else
+            echo "tools/audit_dataset.py not present; skipping dataset audit tool"
+          fi
+      - name: Run release hygiene audit
+        run: make check-clean
+
+  macos-metal:
+    name: macOS Metal/NEON build checks (no GPU runtime)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+      - name: Build NEON CPU binary and generated shader include
+        run: |
+          make -C mac cpu
+          make -C mac marsv4_metal_src.inc
+      - name: Run full NEON CPU verification suite
+        run: make -C mac test-cpu
+      - name: Syntax-check Metal runtime without linking or running Metal
+        run: make -C mac check-syntax

@@ -8,10 +8,13 @@
 // =============================================================================
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -28,6 +31,10 @@ struct WsdSchedule {
   float quench_start = 0.80f;  // 80% fluid plateau, 20% 1-sqrt(q) quench
 
   float Eval(float prog) const {
+    if (!std::isfinite(prog) || !std::isfinite(lr_max) || !std::isfinite(lr_min) ||
+        !std::isfinite(warmup_frac) || !std::isfinite(quench_start)) {
+      return 0.0f;  // fail-safe finite LR on malformed schedule/input
+    }
     const float p = std::clamp(prog, 0.0f, 1.0f);
     if (warmup_frac > 0.0f && p < warmup_frac) {
       return lr_max * (p / warmup_frac);
@@ -272,7 +279,7 @@ struct Mp2sMatrixSlot {
   bool decay = true;
   bool two_sided = true;  // true: MP-2S (L & R), false: MP-1S (smaller side only) or Polar-Muon
   bool use_L = true;
-  bool use_R = true;
+  bool use_R = true;  // false when a side exceeds max_precond_dim => one-sided MP-1S (e.g. H4 V_val/V_mar: 664 cols)
 
   std::vector<double> M_ema;     // [m x n] normalized EMA momentum
   std::vector<double> L_ema;     // [m x m] left covariance EMA
@@ -283,7 +290,15 @@ struct Mp2sMatrixSlot {
   int steps_seen = 0;
 
   void Init(const std::string& nm, int off, int m, int n, bool dec, int max_precond_dim = 160) {
+    if (off < 0 || m < 0 || n < 0)
+      throw std::runtime_error("Mp2sMatrixSlot::Init: dimensions/offset must be non-negative");
+    if (max_precond_dim < 0)
+      throw std::runtime_error("Mp2sMatrixSlot::Init: max_precond_dim must be non-negative");
+    const int64_t mn64 = int64_t(m) * int64_t(n);
+    if (mn64 > (int64_t(1) << 30))
+      throw std::runtime_error("Mp2sMatrixSlot::Init: matrix dimensions are too large");
     name = nm; offset = off; rows = m; cols = n; decay = dec;
+    // Dimensions above max_precond_dim are preconditioned on the smaller side only (one-sided MP-1S).
     use_L = (m >= 2 && m <= max_precond_dim);
     use_R = (n >= 2 && n <= max_precond_dim);
     two_sided = (use_L && use_R);
@@ -350,24 +365,141 @@ struct Mp2sHybridOptimizer {
   void Init(int n_params, const std::vector<uint8_t>& dec_mask,
             const std::vector<std::tuple<std::string, int, int, int, bool>>& matrices,
             int max_precond_dim = 160) {
-    total_params = n_params;
-    decay_mask = dec_mask;
-    is_matrix_param.assign(size_t(n_params), 0);
-    adam_m.assign(size_t(n_params), 0.0f);
-    adam_v.assign(size_t(n_params), 0.0f);
-    mat_slots.clear();
-    mat_slots.reserve(matrices.size());
+    if (n_params <= 0)
+      throw std::runtime_error("Mp2sHybridOptimizer::Init: n_params must be > 0");
+    if (dec_mask.size() != size_t(n_params))
+      throw std::runtime_error("Mp2sHybridOptimizer::Init: decay_mask size must equal n_params");
+    if (max_precond_dim <= 0)
+      throw std::runtime_error("Mp2sHybridOptimizer::Init: max_precond_dim must be > 0");
+
+    // Validate all matrix slots before mutating optimizer state.
+    std::vector<uint8_t> owner(size_t(n_params), 0);
+    for (const auto& t : matrices) {
+      const auto& [nm, off, m, n, dec] = t;
+      (void)dec;
+      if (off < 0 || m < 0 || n < 0)
+        throw std::runtime_error("Mp2sHybridOptimizer::Init: matrix '" + nm +
+                                 "' has negative offset or dimensions");
+      const int64_t mn64 = int64_t(m) * int64_t(n);
+      if (mn64 > int64_t(n_params) || int64_t(off) + mn64 > int64_t(n_params))
+        throw std::runtime_error("Mp2sHybridOptimizer::Init: matrix '" + nm +
+                                 "' is out of parameter bounds");
+      const int mn = int(mn64);
+      for (int i = 0; i < mn; ++i) {
+        if (owner[size_t(off) + i])
+          throw std::runtime_error("Mp2sHybridOptimizer::Init: matrix '" + nm +
+                                   "' overlaps another matrix slot");
+        owner[size_t(off) + i] = 1;
+      }
+    }
+
+    std::vector<uint8_t> new_is_matrix(size_t(n_params), 0);
+    std::vector<float> new_adam_m(size_t(n_params), 0.0f);
+    std::vector<float> new_adam_v(size_t(n_params), 0.0f);
+    std::vector<Mp2sMatrixSlot> new_slots;
+    new_slots.reserve(matrices.size());
     for (const auto& t : matrices) {
       const auto& [nm, off, m, n, dec] = t;
       Mp2sMatrixSlot sl;
       sl.Init(nm, off, m, n, dec, max_precond_dim);
-      for (int i = 0; i < m * n; ++i) is_matrix_param[size_t(off + i)] = 1;
-      mat_slots.push_back(std::move(sl));
+      const int mn = m * n;  // bounds-checked above against n_params
+      for (int i = 0; i < mn; ++i) new_is_matrix[size_t(off) + i] = 1;
+      new_slots.push_back(std::move(sl));
     }
+    total_params = n_params;
+    decay_mask = dec_mask;
+    is_matrix_param.swap(new_is_matrix);
+    adam_m.swap(new_adam_m);
+    adam_v.swap(new_adam_v);
+    mat_slots.swap(new_slots);
     step = 0;
   }
 
   void Step(float* P, const float* G, float lr, float wd, float clip = 1.0f) {
+    // Fail closed on invalid configuration/state/inputs before mutating optimizer state.
+    if (total_params <= 0)
+      throw std::runtime_error("Mp2sHybridOptimizer::Step: optimizer is not initialized");
+    if (!P || !G)
+      throw std::runtime_error("Mp2sHybridOptimizer::Step: null parameter or gradient pointer");
+    if (!std::isfinite(lr) || lr < 0.0f)
+      throw std::runtime_error("Mp2sHybridOptimizer::Step: lr must be finite and non-negative");
+    if (!std::isfinite(wd) || wd < 0.0f)
+      throw std::runtime_error("Mp2sHybridOptimizer::Step: wd must be finite and non-negative");
+    if (!std::isfinite(clip) || clip < 0.0f)
+      throw std::runtime_error("Mp2sHybridOptimizer::Step: clip must be finite and non-negative");
+    if (refresh_every <= 0)
+      throw std::runtime_error("Mp2sHybridOptimizer::Step: refresh_every must be > 0");
+    if (step < 0 || step == std::numeric_limits<int>::max())
+      throw std::runtime_error("Mp2sHybridOptimizer::Step: invalid internal step counter");
+    if (!std::isfinite(mu_mom) || !std::isfinite(beta_cov) || !std::isfinite(lam_min) ||
+        !std::isfinite(rms_mult) || !std::isfinite(mat_lr_mult))
+      throw std::runtime_error("Mp2sHybridOptimizer::Step: non-finite optimizer hyperparameter");
+    if (decay_mask.size() != size_t(total_params) ||
+        is_matrix_param.size() != size_t(total_params) ||
+        adam_m.size() != size_t(total_params) ||
+        adam_v.size() != size_t(total_params))
+      throw std::runtime_error("Mp2sHybridOptimizer::Step: optimizer state size mismatch");
+
+    // Validate slot offsets/overlaps/flag consistency and finite state.
+    std::vector<uint8_t> owner(size_t(total_params), 0);
+    size_t owner_count = 0;
+    for (size_t si = 0; si < mat_slots.size(); ++si) {
+      const auto& sl = mat_slots[si];
+      if (sl.offset < 0 || sl.rows < 0 || sl.cols < 0 || sl.steps_seen < 0)
+        throw std::runtime_error("Mp2sHybridOptimizer::Step: slot '" + sl.name +
+                                 "' has invalid offset/dimensions/step count");
+      const int64_t mn64 = int64_t(sl.rows) * int64_t(sl.cols);
+      if (mn64 > int64_t(total_params) || int64_t(sl.offset) + mn64 > int64_t(total_params))
+        throw std::runtime_error("Mp2sHybridOptimizer::Step: slot '" + sl.name +
+                                 "' is out of parameter bounds");
+      const int mn = int(mn64);
+      for (int i = 0; i < mn; ++i) {
+        const size_t idx = size_t(sl.offset) + size_t(i);
+        if (owner[idx])
+          throw std::runtime_error("Mp2sHybridOptimizer::Step: slot '" + sl.name + "' overlaps another slot");
+        if (!is_matrix_param[idx])
+          throw std::runtime_error("Mp2sHybridOptimizer::Step: slot '" + sl.name +
+                                   "' range is not marked as matrix parameters");
+        owner[idx] = 1;
+      }
+      owner_count += size_t(mn);
+      auto check_state = [&](const std::vector<double>& v, size_t expected, const char* what) {
+        if (v.size() != expected)
+          throw std::runtime_error("Mp2sHybridOptimizer::Step: slot '" + sl.name +
+                                   "' state size mismatch (" + what + ")");
+        for (double x : v) {
+          if (!std::isfinite(x))
+            throw std::runtime_error("Mp2sHybridOptimizer::Step: slot '" + sl.name +
+                                     "' non-finite state (" + what + ")");
+        }
+      };
+      check_state(sl.M_ema, size_t(mn), "M_ema");
+      if (sl.use_L) {
+        const size_t mm = size_t(sl.rows) * size_t(sl.rows);
+        check_state(sl.L_ema, mm, "L_ema");
+        check_state(sl.Z_L, mm, "Z_L");
+        check_state(sl.P4_L, mm, "P4_L");
+      }
+      if (sl.use_R) {
+        const size_t nn = size_t(sl.cols) * size_t(sl.cols);
+        check_state(sl.R_ema, nn, "R_ema");
+        check_state(sl.Z_R, nn, "Z_R");
+        check_state(sl.P4_R, nn, "P4_R");
+      }
+    }
+    size_t flagged_matrices = 0;
+    for (int i = 0; i < total_params; ++i) {
+      if (is_matrix_param[size_t(i)]) ++flagged_matrices;
+      if (!std::isfinite(P[i]))
+        throw std::runtime_error("Mp2sHybridOptimizer::Step: non-finite parameter at index " + std::to_string(i));
+      if (!std::isfinite(G[i]))
+        throw std::runtime_error("Mp2sHybridOptimizer::Step: non-finite gradient at index " + std::to_string(i));
+      if (!std::isfinite(adam_m[size_t(i)]) || !std::isfinite(adam_v[size_t(i)]))
+        throw std::runtime_error("Mp2sHybridOptimizer::Step: non-finite Adam state at index " + std::to_string(i));
+    }
+    if (flagged_matrices != owner_count)
+      throw std::runtime_error("Mp2sHybridOptimizer::Step: is_matrix_param/slot layout mismatch");
+
     ++step;
     // 1. Global gradient norm clipping (identical hygiene to AdamW baseline)
     double gsq = 0.0;
@@ -397,11 +529,19 @@ struct Mp2sHybridOptimizer {
     const double eta_mat = double(lr) * mat_lr_mult;
     const bool do_refresh = (step == 1 || (step % refresh_every == 0));
     const int n_slots = int(mat_slots.size());
+    std::atomic<int> slot_bad{0};
     #pragma omp parallel for schedule(dynamic) if(n_slots > 1)
     for (int si = 0; si < n_slots; ++si) {
       auto& sl = mat_slots[size_t(si)];
       const int m = sl.rows, n = sl.cols, mn = m * n;
       ++sl.steps_seen;
+      if (mn == 0) continue;
+      const float wd_fac = sl.decay ? (1.0f - lr * wd) : 1.0f;
+      auto apply_decay_only = [&]() {
+        if (sl.decay) {
+          for (int i = 0; i < mn; ++i) P[sl.offset + i] *= wd_fac;
+        }
+      };
 
       // Load clipped gradient G_mat [m x n]
       const size_t mn_sz = static_cast<size_t>(mn);
@@ -484,7 +624,8 @@ struct Mp2sHybridOptimizer {
       double pol_f2 = 0.0;
       for (double v : U_pol) pol_f2 += v * v;
       const double pol_fnorm = std::sqrt(pol_f2);
-      if (pol_fnorm < 1e-12) continue;
+      if (!std::isfinite(pol_fnorm)) { slot_bad.store(1); apply_decay_only(); continue; }
+      if (pol_fnorm < 1e-12) { apply_decay_only(); continue; }
 
       // Unwhiten: U_MP = P4_L @ U_pol @ P4_R^T
       std::vector<double> U_mp(mn_sz);
@@ -502,16 +643,29 @@ struct Mp2sHybridOptimizer {
       double ump_f2 = 0.0;
       for (double v : U_mp) ump_f2 += v * v;
       const double ump_fnorm = std::sqrt(ump_f2);
-      if (ump_fnorm < 1e-12) continue;
+      if (!std::isfinite(ump_fnorm)) { slot_bad.store(1); apply_decay_only(); continue; }
+      if (ump_fnorm < 1e-12) { apply_decay_only(); continue; }
 
       // Exact Eq. (34) Frobenius RMS Grafting (cancels AM-HM overheating identically!)
       // ||dW||_F = eta_mat * rms_mult * sqrt(max(m, n)) * ||NS_5(M_tilde)||_F
       //         ~= eta_mat * rms_mult * sqrt(m * n)  =>  per-element RMS ~= rms_mult * eta_mat!
       const double step_scale = eta_mat * rms_mult * std::sqrt(double(std::max(m, n))) * (pol_fnorm / ump_fnorm);
-      const float wd_fac = sl.decay ? (1.0f - lr * wd) : 1.0f;
+      if (!std::isfinite(step_scale)) { slot_bad.store(1); apply_decay_only(); continue; }
       for (int i = 0; i < mn; ++i) {
-        P[sl.offset + i] = P[sl.offset + i] * wd_fac - float(step_scale * U_mp[size_t(i)]);
+        const float updated = P[sl.offset + i] * wd_fac - float(step_scale * U_mp[size_t(i)]);
+        if (!std::isfinite(updated)) { slot_bad.store(1); continue; }
+        P[sl.offset + i] = updated;
       }
+    }
+    if (slot_bad.load(std::memory_order_relaxed))
+      throw std::runtime_error("Mp2sHybridOptimizer::Step: non-finite matrix update produced");
+    for (int i = 0; i < total_params; ++i) {
+      if (!std::isfinite(P[i]))
+        throw std::runtime_error("Mp2sHybridOptimizer::Step: non-finite parameter produced at index " +
+                                 std::to_string(i));
+      if (!std::isfinite(adam_m[size_t(i)]) || !std::isfinite(adam_v[size_t(i)]))
+        throw std::runtime_error("Mp2sHybridOptimizer::Step: non-finite Adam state produced at index " +
+                                 std::to_string(i));
     }
   }
 };
@@ -598,24 +752,176 @@ inline bool VerifyMp2sAndDyadicGates(bool verbose = true) {
   const double p4_asym = std::sqrt(sym_err2 / double(d));
   if (q_err > 1e-10) ok = false;
 
-  // Gate C: Strict Descent Guarantee <M, dW_MP> < 0 on random M
+  // Gate C: Strict descent guarantee <M, U_MP> > 0 on diverse nonzero M
+  // (random dense + offset dense + rank-1), checked via relative cosine and
+  // strict Frobenius-norm decrease under the optimal line-search step.
   std::vector<double> M(d * d), tmp(d * d), Mt(d * d), Up(d * d), Ump(d * d);
-  for (int i = 0; i < d * d; ++i) M[i] = std::sin(1.7 * i + 0.3);
-  mp2s_detail::MatMulTN(P4.data(), M.data(), tmp.data(), d, d, d);
-  mp2s_detail::MatMul(tmp.data(), P4.data(), Mt.data(), d, d, d);
-  mp2s_detail::PolarNS5(Mt.data(), Up.data(), d, d);
-  mp2s_detail::MatMul(P4.data(), Up.data(), tmp.data(), d, d, d);
-  mp2s_detail::MatMulNT(tmp.data(), P4.data(), Ump.data(), d, d, d);
-  double ip = 0.0;
-  for (int i = 0; i < d * d; ++i) ip += M[i] * Ump[i];
-  if (!(ip > 0.0)) ok = false;
+  bool gate_c_ok = true;
+  double max_ip = 0.0, min_cos = 1e30;
+  for (int trial = 0; trial < 3; ++trial) {
+    for (int i = 0; i < d; ++i) {
+      for (int j = 0; j < d; ++j) {
+        const int k = i * d + j;
+        if (trial == 0) M[k] = std::sin(1.7 * k + 0.3);
+        else if (trial == 1) M[k] = std::cos(0.9 * k + 0.5) + 0.25 * double((i + j) % 3 - 1);
+        else M[k] = std::sin(0.31 * i + 0.2) * std::cos(0.27 * j + 0.1);  // rank-1
+      }
+    }
+    mp2s_detail::MatMulTN(P4.data(), M.data(), tmp.data(), d, d, d);
+    mp2s_detail::MatMul(tmp.data(), P4.data(), Mt.data(), d, d, d);
+    mp2s_detail::PolarNS5(Mt.data(), Up.data(), d, d);
+    mp2s_detail::MatMul(P4.data(), Up.data(), tmp.data(), d, d, d);
+    mp2s_detail::MatMulNT(tmp.data(), P4.data(), Ump.data(), d, d, d);
+    double ip = 0.0, m_f2 = 0.0, u_f2 = 0.0;
+    for (int i = 0; i < d * d; ++i) {
+      ip += M[i] * Ump[i];
+      m_f2 += M[i] * M[i];
+      u_f2 += Ump[i] * Ump[i];
+    }
+    const double m_fn = std::sqrt(m_f2), u_fn = std::sqrt(u_f2);
+    if (!(m_f2 > 1e-12) || !(u_f2 > 1e-12) || !std::isfinite(ip) || !std::isfinite(u_f2)) {
+      gate_c_ok = false;
+      continue;
+    }
+    const double cosang = ip / (m_fn * u_fn);
+    if (!std::isfinite(cosang) || !(cosang > 1e-2)) gate_c_ok = false;
+    if (!(ip > 0.0)) gate_c_ok = false;
+    const double alpha = ip / u_f2;
+    const double new_f2 = m_f2 - 2.0 * alpha * ip + alpha * alpha * u_f2;
+    if (!std::isfinite(new_f2) || !(new_f2 < m_f2 - 1e-12)) gate_c_ok = false;
+    max_ip = std::max(max_ip, ip);
+    min_cos = std::min(min_cos, cosang);
+  }
+  if (!gate_c_ok) ok = false;
+
+  // Gate D: Actual Mp2sHybridOptimizer Init/Step integration + slot/config/state rejection smoke test.
+  bool gate_d_ok = true;
+  int gate_d_steps = 0;
+  try {
+    const int n_params = 20;
+    using MatSpec = std::tuple<std::string, int, int, int, bool>;
+    std::vector<uint8_t> dec(size_t(n_params), 0);
+    for (int i = 0; i < n_params; ++i)
+      dec[size_t(i)] = (i < 12 || i == 16 || i == 17) ? 1 : 0;
+    std::vector<MatSpec> mats = {MatSpec("A", 0, 4, 3, true), MatSpec("B", 12, 2, 2, false)};
+    Mp2sHybridOptimizer opt;
+    opt.refresh_every = 2;
+    opt.Init(n_params, dec, mats, 16);
+    if (opt.total_params != n_params || opt.mat_slots.size() != 2) gate_d_ok = false;
+    for (int i = 0; i < 16; ++i) if (!opt.is_matrix_param[size_t(i)]) gate_d_ok = false;
+    for (int i = 16; i < n_params; ++i) if (opt.is_matrix_param[size_t(i)]) gate_d_ok = false;
+    if (opt.mat_slots.size() == 2 &&
+        (!opt.mat_slots[0].use_L || !opt.mat_slots[0].use_R || !opt.mat_slots[0].two_sided))
+      gate_d_ok = false;
+
+    std::vector<float> P(static_cast<size_t>(n_params), 0.0f), G(static_cast<size_t>(n_params), 0.0f);
+    for (int i = 0; i < n_params; ++i) {
+      P[size_t(i)] = 0.25f * float(std::sin(0.7 * i + 0.1));
+      G[size_t(i)] = 0.10f * float(std::cos(0.9 * i)) + ((i % 3 == 0) ? 0.20f : 0.0f);
+    }
+    const std::vector<float> P0 = P;
+    for (int s = 0; s < 3; ++s) opt.Step(P.data(), G.data(), 0.05f, 0.1f, 1.0f);
+    if (opt.step != 3) gate_d_ok = false;
+    bool mat_changed = false, scalar_changed = false, all_finite = true;
+    for (int i = 0; i < n_params; ++i) {
+      if (!std::isfinite(P[size_t(i)])) all_finite = false;
+      if (i < 16 && std::fabs(double(P[size_t(i)] - P0[size_t(i)])) > 1e-8) mat_changed = true;
+      if (i >= 16 && std::fabs(double(P[size_t(i)] - P0[size_t(i)])) > 1e-8) scalar_changed = true;
+    }
+    if (!all_finite || !mat_changed || !scalar_changed) gate_d_ok = false;
+
+    // Zero-gradient step must still decay matrix slots (no early continue before decay).
+    Mp2sHybridOptimizer opt0;
+    opt0.refresh_every = 5;
+    opt0.Init(n_params, dec, mats, 16);
+    std::vector<float> Pz(size_t(n_params), 0.5f);
+    std::vector<float> Gz(size_t(n_params), 0.0f);
+    const float lr0 = 0.02f, wd0 = 0.1f;
+    const float decay_fac = 1.0f - lr0 * wd0;
+    opt0.Step(Pz.data(), Gz.data(), lr0, wd0, 1.0f);
+    bool decay_ok = true;
+    for (int i = 0; i < 12; ++i)
+      if (std::fabs(double(Pz[size_t(i)] - 0.5f * decay_fac)) > 1e-6) decay_ok = false;
+    for (int i = 12; i < 16; ++i)
+      if (std::fabs(double(Pz[size_t(i)] - 0.5f)) > 1e-6) decay_ok = false;
+    for (int i = 16; i < n_params; ++i) {
+      const float expect = dec[size_t(i)] ? (0.5f * decay_fac) : 0.5f;
+      if (std::fabs(double(Pz[size_t(i)] - expect)) > 1e-6) decay_ok = false;
+    }
+    if (!decay_ok) gate_d_ok = false;
+
+    // Schedule must stay finite at boundaries and on malformed input.
+    {
+      WsdSchedule wsd;
+      const float s0 = wsd.Eval(0.0f), s1 = wsd.Eval(1.0f);
+      const float snan = wsd.Eval(std::numeric_limits<float>::quiet_NaN());
+      const float sinf = wsd.Eval(std::numeric_limits<float>::infinity());
+      if (!std::isfinite(s0) || !std::isfinite(s1) || !std::isfinite(snan) || !std::isfinite(sinf) ||
+          s0 < 0.0f || s1 < 0.0f || snan < 0.0f || sinf < 0.0f)
+        gate_d_ok = false;
+    }
+
+    auto throws_re = [](auto&& fn) {
+      try {
+        fn();
+      } catch (const std::runtime_error&) {
+        return true;
+      } catch (...) {
+        return false;
+      }
+      return false;
+    };
+    const std::vector<uint8_t> empty_dec;
+    const std::vector<MatSpec> empty_mats;
+    if (!throws_re([&] { Mp2sHybridOptimizer o; o.Init(0, empty_dec, empty_mats, 16); })) gate_d_ok = false;
+    if (!throws_re([&] { Mp2sHybridOptimizer o; o.Init(4, std::vector<uint8_t>(3, 1), empty_mats, 16); })) gate_d_ok = false;
+    if (!throws_re([&] { Mp2sHybridOptimizer o; o.Init(4, std::vector<uint8_t>(4, 1),
+                         std::vector<MatSpec>{MatSpec("m", 0, -1, 2, true)}, 16); })) gate_d_ok = false;
+    if (!throws_re([&] { Mp2sHybridOptimizer o; o.Init(4, std::vector<uint8_t>(4, 1),
+                         std::vector<MatSpec>{MatSpec("m", 3, 2, 2, true)}, 16); })) gate_d_ok = false;
+    if (!throws_re([&] { Mp2sHybridOptimizer o; o.Init(8, std::vector<uint8_t>(8, 1),
+                         std::vector<MatSpec>{MatSpec("a", 0, 2, 2, true), MatSpec("b", 2, 2, 2, true)}, 16); })) gate_d_ok = false;
+    if (!throws_re([&] { Mp2sHybridOptimizer o; o.Init(4, std::vector<uint8_t>(4, 1),
+                         std::vector<MatSpec>{MatSpec("m", 0, 2, 2, true)}, 0); })) gate_d_ok = false;
+
+    // Step-level rejections: refresh_every<=0, non-finite P/G/Adam state, invalid slot offset.
+    {
+      Mp2sHybridOptimizer o;
+      o.refresh_every = 2;
+      o.Init(n_params, dec, mats, 16);
+      std::vector<float> Pb = P, Gb = G;
+      const int step_before = o.step;
+      o.refresh_every = 0;
+      if (!throws_re([&] { o.Step(Pb.data(), Gb.data(), 0.01f, 0.0f); })) gate_d_ok = false;
+      if (o.step != step_before) gate_d_ok = false;
+      if (!throws_re([&] { o.Step(Pb.data(), Gb.data(), std::numeric_limits<float>::quiet_NaN(), 0.0f); })) gate_d_ok = false;
+      if (!throws_re([&] { o.Step(Pb.data(), Gb.data(), 0.01f, std::numeric_limits<float>::infinity()); })) gate_d_ok = false;
+      o.refresh_every = 2;
+      Pb = P; Gb = G; Pb[0] = std::numeric_limits<float>::quiet_NaN();
+      if (!throws_re([&] { o.Step(Pb.data(), Gb.data(), 0.01f, 0.0f); })) gate_d_ok = false;
+      Pb = P; Gb = G; Gb[3] = std::numeric_limits<float>::infinity();
+      if (!throws_re([&] { o.Step(Pb.data(), Gb.data(), 0.01f, 0.0f); })) gate_d_ok = false;
+      Pb = P; Gb = G;
+      o.mat_slots[0].offset = n_params;
+      if (!throws_re([&] { o.Step(Pb.data(), Gb.data(), 0.01f, 0.0f); })) gate_d_ok = false;
+      o.mat_slots[0].offset = 0;
+      o.adam_m[0] = std::numeric_limits<float>::quiet_NaN();
+      if (!throws_re([&] { o.Step(Pb.data(), Gb.data(), 0.01f, 0.0f); })) gate_d_ok = false;
+    }
+    gate_d_steps = opt.step;
+  } catch (...) {
+    gate_d_ok = false;
+  }
+  if (!gate_d_ok) ok = false;
 
   if (verbose) {
     std::printf("[MP-2S + Dyadic S^2 Gate] %s\n", ok ? "PASS" : "FAIL");
     std::printf("  S^2 Dyadic 12-FLOP halving (dt=0.5 & 0.25 vs 1.0): max_err=%.3e | norm_err=%.3e\n",
                 max_dyadic_err, max_norm_err);
-    std::printf("  Q=(P4 P4^T)^2 vs C^-1 (kappa=64, P4_asym=%.3f)    : rel_err=%.3e | <M,U_MP>=+%.4f\n",
-                p4_asym, q_err, ip);
+    std::printf("  Q=(P4 P4^T)^2 vs C^-1 (kappa=64, P4_asym=%.3f)    : rel_err=%.3e | min_cos=%.3f max<M,U_MP>=+%.4f\n",
+                p4_asym, q_err, min_cos, max_ip);
+    std::printf("  Optimizer Init/Step integration & fail-closed tests: %s (steps=%d)\n",
+                gate_d_ok ? "PASS" : "FAIL", gate_d_steps);
   }
   return ok;
 }

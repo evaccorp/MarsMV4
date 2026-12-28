@@ -10,11 +10,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -41,6 +45,7 @@ constexpr int   kNumRegs      = 15;  // 4 Q_in + 4 Q_out + 4 edges + 2 diags + 1
 constexpr int   kRegTypes     = 5;   // 0=Q_in, 1=Q_out, 2=Edge, 3=Diag, 4=Center
 constexpr int   kMacroOrbs    = 44;  // 44 exact D4-equivariant directed pair orbits on the 15 Kadanoff regions!
 constexpr int   kMaxKm        = 8;
+constexpr int   kMaxK         = 16;  // Matches GPU engine max_K; checkpoint K1/K2 must be in [1, kMaxK]
 constexpr int   kMaxPolHid    = 20;  // Supports pol_hid up to 20 (H3)
 constexpr int   kMaxRv        = 8;
 constexpr int   kMaxValFeat   = 672; // Supports up to 9*72 + 16 = 664 (H4 mean+std+mnorm)
@@ -73,11 +78,12 @@ static uint8_t h_sq_e_cnt[64];
 static uint8_t h_sq_e_idx[64][2];
 static uint8_t h_sq_dc_cnt[64];
 static uint8_t h_sq_dc_idx[64][2];
+// Per-TU once flag (internal linkage) matching the per-TU static geometry tables above.
+static std::once_flag h_geo_init_flag;
 
 static inline void InitHostGeoTables() {
-    static bool inited = false;
-    if (inited) return;
-    inited = true;
+    // Thread-safe one-time initialization (std::call_once retries if an exception is thrown).
+    std::call_once(h_geo_init_flag, []() {
     for (int sq = 0; sq < 64; ++sq) {
         int r = sq >> 3, c = sq & 7;
         int a = std::min(r, 7 - r), b = std::min(c, 7 - c);
@@ -552,6 +558,7 @@ static inline void InitHostGeoTables() {
     for (int b = 0; b < 256; ++b)
         for (int k = 0; k < 8; ++k)
             h_byte_mask_ps[b][k] = ((b >> k) & 1) ? 1.0f : 0.0f;
+    });
 }
 
 
@@ -658,19 +665,21 @@ struct V4Spec {
             s.pol_ctx_mode = 2; s.val_mode = 2; s.R_v = 6; s.R_m = 6; s.pol_hid = 20;
             s.R_pb = 28; s.R_pfg = 1; s.K1 = 3; s.K2 = 6;
         } else if (id == 4) {
-            // H4 Synthesis (32,666p = 63.80 KB Q1.15): H2 fast d_hid=48 + Km=4 full m_E_macro + H3 mean+std + H1 decoupled V_val(4)/V_mar(2) + H2 val-only 1D FiLM-SiLU + H3 4-type g_dual + H2 u_val!
+            // H4 Synthesis (32,666p; derived 63.80 KiB Q1.15): H2 fast d_hid=48 + Km=4 full m_E_macro + H3 mean+std + H1 decoupled V_val(4)/V_mar(2) + H2 val-only 1D FiLM-SiLU + H3 4-type g_dual + H2 u_val!
             s.name = "L2_MarsV4_H4_Synthesis";
             s.H = 24; s.R_e = kAnaOps; s.R_o = 2; s.R_ax = 16; s.d_hid = 48;
             s.Km = 4; s.R_ax_m = 12; s.d_hid_m = 32; s.emacro_rank = 0;
             s.pol_ctx_mode = 3; s.val_mode = 3; s.R_v = 4; s.R_m = 2; s.pol_hid = 16;
             s.R_pb = 32; s.R_pfg = 2; s.K1 = 3; s.K2 = 6;
-        } else {
+        } else if (id == 1) {
             // Blueprint H1: 100% ZERO-MLP decoupled V_val(4)+V_mar(4) on M_fin+||M_raw|| + pure M_raw Policy!
             s.name = "L2_MarsV4_H1_PureLin";
             s.H = 24; s.R_e = kAnaOps; s.R_o = 2; s.R_ax = 16; s.d_hid = 56;
             s.Km = 3; s.R_ax_m = 12; s.d_hid_m = 28; s.emacro_rank = 0;
             s.pol_ctx_mode = 0; s.val_mode = 0; s.R_v = 4; s.R_m = 4; s.pol_hid = 16;
             s.R_pb = 24; s.R_pfg = 2; s.K1 = 3; s.K2 = 6;
+        } else {
+            throw std::runtime_error("Unknown Mars v4 spec id: " + std::to_string(id));
         }
         if (id == 0 || id == 12) s.R_m = s.R_v;
         s.D = 3 * s.H;
@@ -962,28 +971,249 @@ struct V4Spec {
     }
 };
 
+static inline bool IsKnownV4SpecId(int id) {
+    switch (id) {
+        case 0: case 1: case 2: case 3: case 4: case 12: case 13: case 14: return true;
+        default: return false;
+    }
+}
+
+// Returns an empty string when spec geometry/layout/K bounds are valid; otherwise a reason.
+// All fixed stack bounds used by CpuV4Model::InitFromSpecParams / Eval are enforced here.
+static inline std::string ValidateV4Spec(const V4Spec& sp) {
+    if (!IsKnownV4SpecId(sp.id)) return "unknown spec id " + std::to_string(sp.id);
+    if (sp.H < 1 || sp.H > kMaxH) return "H out of range [1," + std::to_string(kMaxH) + "]";
+    if (sp.D != 3 * sp.H || sp.D <= 0 || sp.D > kMaxD) return "D must equal 3*H and be <= kMaxD";
+    if (sp.R_e < 1 || sp.R_e > kAnaOps) return "R_e out of range";
+    if (sp.R_o < 1 || sp.R_o > 64) return "R_o out of range";
+    if (sp.R_ax < 1 || sp.R_ax > 32) return "R_ax out of range";
+    if (sp.d_hid < 1 || sp.d_hid > 128) return "d_hid out of range";
+    if (sp.Km < 1 || sp.Km > kMaxKm) return "Km out of range [1," + std::to_string(kMaxKm) + "]";
+    if (sp.K1 < 1 || sp.K1 > kMaxK || sp.K2 < 1 || sp.K2 > kMaxK)
+        return "K1/K2 out of range [1," + std::to_string(kMaxK) + "]";
+    if (sp.R_ax_m < 1 || sp.R_ax_m > 32) return "R_ax_m out of range";
+    if (sp.d_hid_m < 1 || sp.d_hid_m > 64) return "d_hid_m out of range";
+    if (sp.emacro_rank < 0 || sp.emacro_rank > kMacroOrbs) return "emacro_rank out of range";
+    if (sp.pol_ctx_mode < 0 || sp.pol_ctx_mode > 3) return "pol_ctx_mode out of range";
+    if (sp.val_mode < 0 || sp.val_mode > 3) return "val_mode out of range";
+    if (sp.R_v < 1 || sp.R_v > kMaxRv) return "R_v out of range";
+    if (sp.R_m < 1 || sp.R_m > kMaxRv) return "R_m out of range";
+    if (sp.pol_hid < 1 || sp.pol_hid > kMaxPolHid) return "pol_hid out of range";
+    if (sp.R_pb < 1 || sp.R_pb > 1024) return "R_pb out of range";
+    if (sp.R_pfg < 1 || sp.R_pfg > 1024) return "R_pfg out of range";
+
+    if (sp.mnorm_grp < 1 || sp.mnorm_grp > sp.H || (sp.H % sp.mnorm_grp) != 0)
+        return "mnorm_grp must divide H";
+    const int expected_mnorm_dim = (sp.val_mode == 2) ? 0 : (4 * sp.mnorm_grp);
+    if (sp.mnorm_dim != expected_mnorm_dim || sp.mnorm_dim < 0 || sp.mnorm_dim > 32)
+        return "mnorm_dim inconsistent with mnorm_grp/val_mode";
+    const int expected_val_feat = (sp.val_mode == 2) ? (9 * sp.D)
+                                : ((sp.val_mode == 3) ? (9 * sp.D + sp.mnorm_dim) : (6 * sp.D + sp.mnorm_dim));
+    if (sp.val_feat != expected_val_feat || sp.val_feat < 1 || sp.val_feat > kMaxValFeat)
+        return "val_feat inconsistent with val_mode/D";
+
+    if (sp.total_params <= 0) return "total_params must be positive";
+    int cursor = 0;
+    for (const auto& span : sp.spans) {
+        if (span.off != cursor) return "span layout offset mismatch for " + span.name;
+        if (span.sz < 0 || int64_t(cursor) + int64_t(span.sz) > int64_t(sp.total_params))
+            return "span size out of range for " + span.name;
+        cursor += span.sz;
+    }
+    if (cursor != sp.total_params) return "spans do not cover total_params";
+
+    std::string err;
+    auto chk = [&](int off, long long sz, const char* nm) {
+        if (!err.empty()) return;
+        if (off < 0 || sz < 0 || int64_t(off) + sz > int64_t(sp.total_params))
+            err = std::string(nm) + " offset/size out of range";
+    };
+    chk(sp.off_tile, 1LL * kDedTiles * sp.D, "tile_emb");
+    chk(sp.off_hopf, 1LL * kHopfFeats * sp.D, "hopf_w");
+    chk(sp.off_orbit, 1LL * kOrbits * sp.D, "orbit_emb");
+    for (int st = 0; st < kStages; ++st) {
+        const auto& b = sp.blk[st];
+        chk(b.mqk_abw, 1LL * sp.H * 5, "mqk_abw");
+        chk(b.mqk_ang, 1LL * sp.H * 2, "mqk_ang");
+        chk(b.vscale, 1LL * sp.H, "v_scale");
+        chk(b.rv, 1LL * sp.H * 3, "r_V");
+        chk(b.ue, 1LL * sp.H * sp.R_e, "U_e");
+        chk(b.uoq, 1LL * sp.H * sp.R_o * kOrbits, "U_oq");
+        chk(b.uok, 1LL * sp.H * sp.R_o * kOrbits, "U_ok");
+        chk(b.wg, 1LL * sp.H * kGaugeLinks, "w_gauge");
+        chk(b.beta, sp.H, "beta");
+        chk(b.omega, sp.H, "omega");
+        chk(b.gamma, sp.H, "gamma");
+        chk(b.omega_mix, sp.H, "omega_mix");
+        chk(b.gamma_mix, sp.H, "gamma_mix");
+        chk(b.pin, 1LL * sp.R_ax * 2 * sp.D, "P_in");
+        chk(b.wup, 1LL * sp.d_hid * sp.R_ax, "W_up");
+        chk(b.bup, sp.d_hid, "b_up");
+        chk(b.wdn, 1LL * sp.R_ax * sp.d_hid, "W_dn");
+        chk(b.bdn, sp.R_ax, "b_dn");
+        chk(b.qout, 1LL * sp.D * sp.R_ax, "Q_out");
+        chk(b.bout, sp.D, "b_out");
+    }
+    chk(sp.off_wvc, 1LL * sp.H * kVcChans, "w_vcycle");
+    chk(sp.off_omvc, sp.H, "omega_vc");
+    chk(sp.off_gamvc, sp.H, "gamma_vc");
+    chk(sp.off_vrot_vc, 1LL * kVcCorSlots * sp.H * 3, "V_rot_vc_cor");
+    chk(sp.off_vrot, 1LL * kNumSlots * sp.H * 3, "V_rot");
+    chk(sp.off_mtype, 1LL * kRegTypes * sp.D, "m_type_bias");
+    chk(sp.off_m_mqk_abw, 1LL * sp.H * 5, "m_mqk_abw");
+    chk(sp.off_m_mqk_ang, 1LL * sp.H * 2, "m_mqk_ang");
+    chk(sp.off_m_vscale, sp.H, "m_v_scale");
+    chk(sp.off_m_rv, 1LL * sp.H * 3, "m_r_V");
+    if (sp.emacro_rank == 0) {
+        chk(sp.off_m_emacro, 1LL * sp.H * kMacroOrbs, "m_E_macro");
+    } else {
+        chk(sp.off_m_ebias, kMacroOrbs, "m_E_bias");
+        chk(sp.off_m_eu, 1LL * sp.H * sp.emacro_rank, "m_E_U");
+        chk(sp.off_m_ev, 1LL * sp.emacro_rank * kMacroOrbs, "m_E_V");
+    }
+    chk(sp.off_m_beta, sp.H, "m_beta");
+    chk(sp.off_m_omega, sp.H, "m_omega");
+    chk(sp.off_m_gamma, sp.H, "m_gamma");
+    chk(sp.off_m_omega_mix, sp.H, "m_omega_mix");
+    chk(sp.off_m_gamma_mix, sp.H, "m_gamma_mix");
+    chk(sp.off_m_pin, 1LL * sp.R_ax_m * 2 * sp.D, "m_P_in");
+    chk(sp.off_m_pphi, 1LL * sp.R_ax_m * kPhaseDim, "m_P_phi");
+    chk(sp.off_m_wup, 1LL * sp.d_hid_m * sp.R_ax_m, "m_W_up");
+    chk(sp.off_m_bup, sp.d_hid_m, "m_b_up");
+    chk(sp.off_m_wdn, 1LL * sp.R_ax_m * sp.d_hid_m, "m_W_dn");
+    chk(sp.off_m_bdn, sp.R_ax_m, "m_b_dn");
+    chk(sp.off_m_qout, 1LL * sp.D * sp.R_ax_m, "m_Q_out");
+    chk(sp.off_m_bout, sp.D, "m_b_out");
+    chk(sp.off_vthin, 1LL * sp.R_v * sp.val_feat, "V_thin/V_val");
+    if (sp.val_mode == 0 || sp.val_mode == 3) chk(sp.off_vmar, 1LL * sp.R_m * sp.val_feat, "V_mar");
+    chk(sp.off_wvp, 1LL * sp.R_v * (1 + kPhaseDim), "W_vp");
+    chk(sp.off_wmp, 1LL * sp.R_m * (1 + kPhaseDim), "W_mp");
+    chk(sp.off_wvphi, kPhaseDim, "W_vphi");
+    chk(sp.off_bv2, 1, "b_v2");
+    chk(sp.off_wmphi, kPhaseDim, "W_mphi");
+    chk(sp.off_bm2, 1, "b_m2");
+    if (sp.val_mode == 1 || sp.val_mode == 3) {
+        chk(sp.off_wvfg, 1LL * sp.R_v * kPhaseDim, "W_vfg");
+        chk(sp.off_wvfb, 1LL * sp.R_v * kPhaseDim, "W_vfb");
+        chk(sp.off_wv2r, sp.R_v, "W_v2r");
+        if (sp.val_mode == 1) chk(sp.off_wm2r, sp.R_v, "W_m2r");
+    }
+    chk(sp.off_bpol, 1LL * sp.R_pb * sp.D, "B_pol");
+    chk(sp.off_cp_self, 1LL * sp.pol_hid * sp.R_pb, "C_p_self");
+    chk(sp.off_cp_qin, 1LL * sp.pol_hid * sp.R_pb, "C_p_Qin");
+    chk(sp.off_cp_qout, 1LL * sp.pol_hid * sp.R_pb, "C_p_Qout");
+    chk(sp.off_cp_e, 1LL * sp.pol_hid * sp.R_pb, "C_p_E");
+    chk(sp.off_cp_dc, 1LL * sp.pol_hid * sp.R_pb, "C_p_DC");
+    if (sp.pol_ctx_mode == 1) {
+        chk(sp.off_greg, sp.pol_hid, "g_reg");
+        chk(sp.off_wpmfin, 1LL * sp.pol_hid * sp.R_v, "W_pmfin");
+    } else if (sp.pol_ctx_mode == 2) {
+        chk(sp.off_greg, 4LL * sp.pol_hid, "g_dual");
+    } else if (sp.pol_ctx_mode == 3) {
+        chk(sp.off_greg, 4LL * sp.pol_hid, "g_dual");
+        chk(sp.off_wpmfin, 1LL * sp.pol_hid * sp.R_v, "W_pmfin");
+    }
+    chk(sp.off_wpskip, 1LL * sp.pol_hid * kPolSkip, "W_p_skip");
+    chk(sp.off_bp1, sp.pol_hid, "b_p1");
+    chk(sp.off_upfg, 1LL * sp.pol_hid * sp.R_pfg, "U_pfg");
+    chk(sp.off_vpfg, 1LL * sp.R_pfg * kPolPhaseDim, "V_pfg");
+    chk(sp.off_wp2, sp.pol_hid, "W_p2");
+    chk(sp.off_bp2, 1, "b_p2");
+    chk(sp.off_wpass, sp.D, "w_pass");
+    chk(sp.off_bpass, 1, "b_pass");
+    chk(sp.off_wleg, sp.D, "w_leg");
+    chk(sp.off_cleg, kQuadDim, "c_leg");
+    chk(sp.off_aleg, 1, "a_leg");
+    return err;
+}
+
 static inline void SaveV4Ckpt(const std::string& path, const V4Spec& sp, const std::vector<float>& P) {
-    std::ofstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("Cannot save " + path);
-    const uint32_t meta = 11u | (uint32_t(sp.K1 & 0xFF) << 8) | (uint32_t(sp.K2 & 0xFF) << 16) | (uint32_t(sp.Km & 0xFF) << 24);
-    uint32_t hdr[4] = {0x474D4F4Cu, uint32_t(sp.id), uint32_t(sp.total_params), meta};  // "LOMG" v11 (Mars v4 H1/H2/H3!)
-    f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
-    f.write(reinterpret_cast<const char*>(P.data()), std::streamsize(P.size() * 4));
+    if (!IsKnownV4SpecId(sp.id))
+        throw std::runtime_error("SaveV4Ckpt: unknown spec id " + std::to_string(sp.id));
+    const std::string spec_err = ValidateV4Spec(sp);
+    if (!spec_err.empty()) throw std::runtime_error("SaveV4Ckpt: invalid spec (" + spec_err + ")");
+    if (P.size() != size_t(sp.total_params))
+        throw std::runtime_error("SaveV4Ckpt: parameter count mismatch for " + path);
+    for (size_t i = 0; i < P.size(); ++i) {
+        if (!std::isfinite(P[i]))
+            throw std::runtime_error("SaveV4Ckpt: non-finite parameter at index " + std::to_string(i));
+    }
+    const uint32_t meta = 11u | (uint32_t(sp.K1) << 8) | (uint32_t(sp.K2) << 16) | (uint32_t(sp.Km) << 24);
+    uint32_t hdr[4] = {0x474D4F4Cu, uint32_t(sp.id), uint32_t(sp.total_params), meta};  // "LOMG" v11
+
+    // Atomic temp+rename in the same directory; clean up the temp file on any failure.
+    static std::atomic<uint64_t> tmp_counter{0};
+    const uint64_t seq = tmp_counter.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t stamp = uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string tmp_path = path + ".tmp." + std::to_string(stamp) + "." + std::to_string(seq);
+    auto fail = [&](const std::string& msg) -> void {
+        std::remove(tmp_path.c_str());
+        throw std::runtime_error(msg);
+    };
+    {
+        std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!f) throw std::runtime_error("SaveV4Ckpt: cannot create temp file " + tmp_path + " for " + path);
+        f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        if (!f) fail("SaveV4Ckpt: header write failed for " + path);
+        if (!P.empty()) {
+            f.write(reinterpret_cast<const char*>(P.data()), std::streamsize(P.size() * sizeof(float)));
+            if (!f) fail("SaveV4Ckpt: payload write failed for " + path);
+        }
+        f.flush();
+        if (!f) fail("SaveV4Ckpt: flush failed for " + path);
+        f.close();
+        if (f.fail()) fail("SaveV4Ckpt: close failed for " + path);
+    }
+    if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+        const int err = errno;
+        std::remove(tmp_path.c_str());
+        throw std::runtime_error("SaveV4Ckpt: atomic rename failed for " + path + ": " + std::strerror(err));
+    }
 }
 
 static inline V4Spec LoadV4Ckpt(const std::string& path, std::vector<float>& P) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("Cannot load " + path);
+    const std::streamoff fsize = f.tellg();
+    if (fsize < 0) throw std::runtime_error("Cannot determine size of " + path);
+    if (fsize < std::streamoff(sizeof(uint32_t) * 4))
+        throw std::runtime_error("Truncated LOMG v11 (Mars v4) header: " + path);
+    f.seekg(0, std::ios::beg);
     uint32_t hdr[4]{};
-    f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-    if (hdr[0] != 0x474D4F4Cu || (hdr[3] & 0xFFu) != 11u) throw std::runtime_error("Bad LOMG v11 (Mars v4) magic/ver: " + path);
-    V4Spec sp = V4Spec::Build(int(hdr[1]));
-    if ((hdr[3] >> 8) & 0xFFu) sp.K1 = int((hdr[3] >> 8) & 0xFFu);
-    if ((hdr[3] >> 16) & 0xFFu) sp.K2 = int((hdr[3] >> 16) & 0xFFu);
-    if ((hdr[3] >> 24) & 0xFFu) sp.Km = int((hdr[3] >> 24) & 0xFFu);
-    if (int(hdr[2]) != sp.total_params) throw std::runtime_error("Param mismatch: " + path);
-    P.resize(size_t(sp.total_params));
-    f.read(reinterpret_cast<char*>(P.data()), std::streamsize(P.size() * 4));
+    if (!f.read(reinterpret_cast<char*>(hdr), sizeof(hdr)))
+        throw std::runtime_error("Failed to read LOMG v11 (Mars v4) header: " + path);
+    if (hdr[0] != 0x474D4F4Cu || (hdr[3] & 0xFFu) != 11u)
+        throw std::runtime_error("Bad LOMG v11 (Mars v4) magic/ver: " + path);
+    const int spec_id = int(hdr[1]);
+    if (!IsKnownV4SpecId(spec_id))
+        throw std::runtime_error("Unknown Mars v4 spec id " + std::to_string(spec_id) + ": " + path);
+    V4Spec sp = V4Spec::Build(spec_id);
+    const int k1 = int((hdr[3] >> 8) & 0xFFu);
+    const int k2 = int((hdr[3] >> 16) & 0xFFu);
+    const int km = int((hdr[3] >> 24) & 0xFFu);
+    if (k1 < 1 || k1 > kMaxK || k2 < 1 || k2 > kMaxK)
+        throw std::runtime_error("Checkpoint K1/K2 out of range [1," + std::to_string(kMaxK) + "]: " + path);
+    if (km < 1 || km > kMaxKm)
+        throw std::runtime_error("Checkpoint Km out of range [1," + std::to_string(kMaxKm) + "]: " + path);
+    sp.K1 = k1; sp.K2 = k2; sp.Km = km;
+    const std::string spec_err = ValidateV4Spec(sp);
+    if (!spec_err.empty())
+        throw std::runtime_error("Invalid checkpoint spec (" + spec_err + "): " + path);
+    if (uint64_t(hdr[2]) != uint64_t(sp.total_params))
+        throw std::runtime_error("Param mismatch: " + path);
+    const uint64_t expected_size = 16ULL + uint64_t(sp.total_params) * sizeof(float);
+    if (uint64_t(fsize) != expected_size)
+        throw std::runtime_error("Checkpoint size mismatch (expected " + std::to_string(expected_size) +
+                                 " bytes, got " + std::to_string(uint64_t(fsize)) + "): " + path);
+    std::vector<float> tmp(size_t(sp.total_params));
+    const std::streamsize payload_bytes = std::streamsize(tmp.size() * sizeof(float));
+    if (!f.read(reinterpret_cast<char*>(tmp.data()), payload_bytes) || f.gcount() != payload_bytes)
+        throw std::runtime_error("Short read in checkpoint payload: " + path);
+    for (size_t i = 0; i < tmp.size(); ++i) {
+        if (!std::isfinite(tmp[i]))
+            throw std::runtime_error("Non-finite checkpoint parameter at index " + std::to_string(i) + ": " + path);
+    }
+    P.swap(tmp);
     return sp;
 }
 
@@ -1227,7 +1457,13 @@ static inline double ForwardLossFp64V4(const V4Spec& sp, const std::vector<doubl
                                 const double* tpi, const double* lm, double tv, double tm,
                                 double lam_leg, double lam_val, double lam_mar,
                                 double* out_lg, double* out_v, double* out_m,
-                                bool q15_mode = false, double* max_norm_err = nullptr) {
+                                bool q15_mode = false, double* max_norm_err = nullptr,
+                                bool quantize_weights_q15 = true) {
+    // NOTE: This is an FP64 reference simulation. q15_mode quantizes states/features/phase
+    // (RunLayer0V4Cpu + qnorm3 + readouts) to Q1.15; when quantize_weights_q15 is true,
+    // weights are additionally per-span quantized to Q1.15. quantize_weights_q15=false is
+    // used by the INT8 arm to keep caller-prepared INT8 dequantized weights intact.
+    InitHostGeoTables();
     const int H = sp.H, D = sp.D, Ktot = K1 + K2;
     auto q15 = [&](double x) -> double {
         if (!q15_mode) return x;
@@ -1242,7 +1478,7 @@ static inline double ForwardLossFp64V4(const V4Spec& sp, const std::vector<doubl
     };
 
     std::vector<double> Pw = P;
-    if (q15_mode) {
+    if (q15_mode && quantize_weights_q15) {
         for (const auto& span : sp.spans) {
             double amax = 1e-6;
             for (int i = 0; i < span.sz; ++i) amax = std::max(amax, std::fabs(Pw[span.off + i]));
@@ -1384,7 +1620,7 @@ static inline double ForwardLossFp64V4(const V4Spec& sp, const std::vector<doubl
                 Scur[i*D + h*3 + 0] = so[0]; Scur[i*D + h*3 + 1] = so[1]; Scur[i*D + h*3 + 2] = so[2];
             }
         }
-        // Exact 2-Level Kadanoff Multigrid V-Cycle (FP64 & Bit-Accurate Q1.15 reference!)
+        // 2-Level Kadanoff Multigrid V-Cycle (FP64 reference; q15_mode models Q1.15 quantization, not runtime bit-exactness)
         if (k == K1 - 1 && K1 > 0 && K2 > 0) {
             std::vector<double> M_vc(size_t(kVcNodes) * D, 0.0);
             for (int h = 0; h < H; ++h) {
@@ -1828,7 +2064,7 @@ static inline float avx2_dot_ps(const float* a, const float* b, int n) {
     return res;
 }
 
-// Replaced by avx2_exp2_ps (1-ULP degree-6 minimax 2^x)!
+// Replaced by avx2_exp2_ps (fast degree-6 Taylor approximation of 2^x, ~3 ULP max).
 
 static inline uint64_t CpuShBb(uint64_t x, int d) {
     constexpr uint64_t kNA = 0xFEFEFEFEFEFEFEFEULL, kNH = 0x7F7F7F7F7F7F7F7FULL;
@@ -2005,7 +2241,9 @@ static inline void RunLayer0V4SwarCpu(uint64_t my_bb, uint64_t opp_bb, uint8_t d
 // Replaced by Avx2S2LlgStep8 (8-wide vectorized Native S^2 LLG)!
 
 static inline __m256 avx2_exp2_ps(__m256 x) {
-    // 1-ULP exact degree-6 minimax 2^x on [-126, 126] (zero ln2_hi/lo range reduction!)
+    // Fast degree-6 Taylor approximation of 2^x on x in [-126, 126]:
+    // exponent split via nearest-integer rounding, polynomial in r = x - round(x) in [-0.5, 0.5].
+    // Worst-case error is ~3 ULP in FP32 (not a 1-ULP minimax); inputs below -126 flush to ~2^-126.
     x = _mm256_max_ps(_mm256_set1_ps(-126.0f), _mm256_min_ps(_mm256_set1_ps(126.0f), x));
     const __m256 fx = _mm256_round_ps(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
     const __m256 r  = _mm256_sub_ps(x, fx);
@@ -2185,8 +2423,23 @@ struct CpuV4Model {
     float alpha_leg = 1.0f;
     std::vector<float> tile_orb;        // [3 * 10 * D]
     std::vector<float> pin_mid[kStages], pin_s0[kStages];
+    bool initialized_ = false;
 
     void InitFromSpecParams(const V4Spec& spec_in, const std::vector<float>& params_in) {
+        InitHostGeoTables();
+        const std::string spec_err = ValidateV4Spec(spec_in);
+        if (!spec_err.empty())
+            throw std::runtime_error("CpuV4Model::InitFromSpecParams: invalid spec (" + spec_err + ")");
+        if (params_in.size() != size_t(spec_in.total_params))
+            throw std::runtime_error("CpuV4Model::InitFromSpecParams: parameter count mismatch (expected " +
+                                     std::to_string(spec_in.total_params) + ", got " +
+                                     std::to_string(params_in.size()) + ")");
+        for (size_t i = 0; i < params_in.size(); ++i) {
+            if (!std::isfinite(params_in[i]))
+                throw std::runtime_error("CpuV4Model::InitFromSpecParams: non-finite parameter at index " +
+                                         std::to_string(i));
+        }
+        initialized_ = false;
         sp = spec_in;
         P  = params_in;
         const int H = sp.H, D = sp.D;
@@ -2354,9 +2607,11 @@ struct CpuV4Model {
             }
         }
         alpha_leg = spf(P[sp.off_aleg]);
+        initialized_ = true;
     }
 
     void Load(const std::string& path) {
+        InitHostGeoTables();
         std::vector<float> params;
         V4Spec spec = LoadV4Ckpt(path, params);
         InitFromSpecParams(spec, params);
@@ -2367,6 +2622,11 @@ struct CpuV4Model {
     };
 
     PolicyValue Eval(const Othello8State& st, float temp = 1.0f, DumpTap* tap = nullptr) const {
+        InitHostGeoTables();
+        if (!initialized_ || sp.total_params <= 0 || P.size() != size_t(sp.total_params))
+            throw std::runtime_error("CpuV4Model::Eval: model is not initialized");
+        if (!std::isfinite(temp) || !(temp > 0.0f))
+            throw std::runtime_error("CpuV4Model::Eval: temperature must be finite and > 0");
         const int H = sp.H, D = sp.D;
         uint8_t ded_tile[64];
         alignas(32) float df_all[64 * kHopfFeats], phi[kPhaseDim];
@@ -2821,9 +3081,40 @@ struct CpuV4Model {
         }
 
         PolicyValue out; out.probs.fill(0.0f); out.value = std::tanh(vr);
+        auto checked_out = [&](PolicyValue v) -> PolicyValue {
+            if (!std::isfinite(v.value))
+                throw std::runtime_error("CpuV4Model::Eval: non-finite value output");
+            for (int sq = 0; sq < 64; ++sq) {
+                if (!std::isfinite(v.probs[size_t(sq)]))
+                    throw std::runtime_error("CpuV4Model::Eval: non-finite policy probability");
+            }
+            if (tap) {
+                auto check_buf = [](const float* buf, int n, const char* what) {
+                    if (!buf) return;
+                    for (int i = 0; i < n; ++i) {
+                        if (!std::isfinite(buf[i]))
+                            throw std::runtime_error(std::string("CpuV4Model::Eval: non-finite ") + what + " output");
+                    }
+                };
+                check_buf(tap->S0, D * 64, "S0 tap");
+                check_buf(tap->S1, D * 64, "S1 tap");
+                check_buf(tap->S2, D * 64, "S2 tap");
+                check_buf(tap->Mreg, kNumRegs * D, "Mreg tap");
+                if (sp.mnorm_dim > 0) check_buf(tap->Csp, sp.mnorm_dim, "Csp tap");
+                if (tap->mar && !std::isfinite(*tap->mar))
+                    throw std::runtime_error("CpuV4Model::Eval: non-finite margin output");
+                if (tap->logits) {
+                    for (int sq = 0; sq < 65; ++sq) {
+                        if (!std::isfinite(tap->logits[sq]))
+                            throw std::runtime_error("CpuV4Model::Eval: non-finite logit output");
+                    }
+                }
+            }
+            return v;
+        };
         const uint64_t leg = st.LegalMask();
         const bool need_all_logits = (tap && tap->logits != nullptr);
-        if (!leg && !need_all_logits) return out;
+        if (!leg && !need_all_logits) return checked_out(out);
 
         auto spf = [](float x) { return (x > 20.0f) ? x : std::log1p(std::exp(x)); };
         float pq_b[4][kMaxPolHid]{}, pe_b[4][kMaxPolHid]{}, pdc_b[3][kMaxPolHid]{}, psc[kMaxPolHid]{}, pmfin[kMaxPolHid]{};
@@ -2895,7 +3186,7 @@ struct CpuV4Model {
                 }
             }
             tap->logits[64] = P[sp.off_bpass] + avx2_dot_ps(&P[sp.off_wpass], M_glb, D);
-            if (!leg) return out;
+            if (!leg) return checked_out(out);
         } else {
             uint64_t m = leg;
             while (m) {
@@ -2910,12 +3201,12 @@ struct CpuV4Model {
         const float is = 1.0f / std::max(1e-12f, sm);
         m = leg;
         while (m) { int sq = __builtin_ctzll(m); m &= m - 1; out.probs[size_t(sq)] *= is; }
-        return out;
+        return checked_out(out);
     }
 };
 
 // =============================================================================
-// Egaroucid L12 Multi-Move Distillation Record (exact 84 bytes/board!)
+// Tier1 probe record: 304 bytes/board (EGD4 distillation records are 88 bytes/board)
 
 struct Tier1Sample {
     uint64_t my, opp, legal_mask, near_mask;
@@ -2923,12 +3214,75 @@ struct Tier1Sample {
 };
 static_assert(sizeof(Tier1Sample) == 304, "Tier1Sample size mismatch");
 
+static inline bool ValidateTier1Sample(const Tier1Sample& sm, std::string* why = nullptr) {
+    auto fail = [&](const std::string& msg) {
+        if (why) *why = msg;
+        return false;
+    };
+    if ((sm.my & sm.opp) != 0ULL) return fail("my/opp bitboards overlap");
+    const uint64_t legal = LegalMovesBitboard(sm.my, sm.opp);
+    if (sm.legal_mask != legal) return fail("legal_mask does not match LegalMovesBitboard(my, opp)");
+    if ((sm.near_mask & ~legal) != 0ULL) return fail("near_mask is not a subset of legal_mask");
+    const int occupied = __builtin_popcountll(sm.my | sm.opp);
+    if (int(sm.empty_cnt) != 64 - occupied)
+        return fail("empty_cnt inconsistent with board occupancy");
+    if (legal != 0ULL) {
+        if (sm.best_sq >= 64 || ((legal >> sm.best_sq) & 1ULL) == 0ULL)
+            return fail("best_sq is not a legal move");
+    } else {
+        if (sm.best_sq < 64) return fail("best_sq must be a pass sentinel (>=64) when no legal moves exist");
+    }
+    if (!std::isfinite(sm.value)) return fail("non-finite value");
+    for (int k = 0; k < 65; ++k) {
+        if (!std::isfinite(sm.policy[k]))
+            return fail("non-finite policy entry " + std::to_string(k));
+    }
+    return true;
+}
+
 static inline std::vector<Tier1Sample> LoadTier1(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
+    static constexpr uint32_t kTier1Magic = 0x38544F53u;  // "SOT8" little-endian
+    static constexpr uint32_t kTier1Version = 1u;
+    static constexpr uint32_t kTier1RecSize = 304u;
+    static constexpr uint32_t kMaxTier1Samples = 1'000'000u;
+    static_assert(sizeof(Tier1Sample) == kTier1RecSize, "Tier1Sample record size must match probe format");
+
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("Cannot open " + path);
-    uint32_t hdr[4]{}; f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-    std::vector<Tier1Sample> out(hdr[2]);
-    f.read(reinterpret_cast<char*>(out.data()), std::streamsize(out.size() * sizeof(Tier1Sample)));
+    const std::streamoff fsize = f.tellg();
+    if (fsize < 0) throw std::runtime_error("Cannot determine size of probe: " + path);
+    if (fsize < std::streamoff(sizeof(uint32_t) * 4))
+        throw std::runtime_error("Truncated probe header: " + path);
+    f.seekg(0, std::ios::beg);
+    uint32_t hdr[4]{};
+    if (!f.read(reinterpret_cast<char*>(hdr), sizeof(hdr)) || f.gcount() != std::streamsize(sizeof(hdr)))
+        throw std::runtime_error("Failed to read probe header: " + path);
+    if (hdr[0] != kTier1Magic)
+        throw std::runtime_error("Bad probe magic in " + path + " (expected 0x38544F53 / SOT8)");
+    if (hdr[1] != kTier1Version)
+        throw std::runtime_error("Unsupported probe version " + std::to_string(hdr[1]) + " in " + path);
+    if (hdr[3] != kTier1RecSize)
+        throw std::runtime_error("Probe record size mismatch in " + path + " (expected 304, got " +
+                                 std::to_string(hdr[3]) + ")");
+    if (hdr[2] == 0)
+        throw std::runtime_error("Probe contains zero records: " + path);
+    if (hdr[2] > kMaxTier1Samples)
+        throw std::runtime_error("Probe record count " + std::to_string(hdr[2]) +
+                                 " exceeds cap " + std::to_string(kMaxTier1Samples) + ": " + path);
+    const uint64_t expected_size = 16ULL + uint64_t(hdr[2]) * uint64_t(kTier1RecSize);
+    if (uint64_t(fsize) != expected_size)
+        throw std::runtime_error("Probe file size mismatch in " + path + " (expected " +
+                                 std::to_string(expected_size) + " bytes, got " +
+                                 std::to_string(uint64_t(fsize)) + "): truncated or trailing bytes");
+    std::vector<Tier1Sample> out = std::vector<Tier1Sample>(static_cast<size_t>(hdr[2]));
+    const std::streamsize payload_bytes = std::streamsize(out.size() * sizeof(Tier1Sample));
+    if (!f.read(reinterpret_cast<char*>(out.data()), payload_bytes) || f.gcount() != payload_bytes)
+        throw std::runtime_error("Short read in probe payload: " + path);
+    for (size_t i = 0; i < out.size(); ++i) {
+        std::string why;
+        if (!ValidateTier1Sample(out[i], &why))
+            throw std::runtime_error("Malformed probe record " + std::to_string(i) + " in " + path + ": " + why);
+    }
     return out;
 }
 
@@ -2946,13 +3300,54 @@ struct Q15ParityRes {
     double leg_q15 = 100.0, top1_q15 = 0.0, mae_q15 = 0.0, max_norm_err = 0.0;
     double leg_int8 = 100.0, top1_int8 = 0.0, mae_int8 = 0.0;
     bool valid = false;
+    // Non-breaking extras: full metrics for quantized FP64-simulated arms + FP64-sim FP32 reference
+    // and runtime-vs-simulation differences. Existing fields above are preserved verbatim.
+    double near_q15 = 0.0, vals_q15 = 0.0;
+    double near_int8 = 0.0, vals_int8 = 0.0;
+    double leg_sim_fp32 = 100.0, top1_sim_fp32 = 0.0, near_sim_fp32 = 0.0, vals_sim_fp32 = 0.0, mae_sim_fp32 = 0.0;
+    double max_val_diff_fp32_runtime_vs_sim = 0.0;
+    double max_logit_diff_fp32_runtime_vs_sim = 0.0;
 };
+
+static inline Q15ParityRes InvalidQ15ParityRes(const std::string& why = std::string()) {
+    Q15ParityRes r;
+    r.leg_fp32 = r.top1_fp32 = r.near_fp32 = r.vals_fp32 = r.mae_fp32 = 0.0;
+    r.leg_q15 = r.top1_q15 = r.mae_q15 = r.max_norm_err = 0.0;
+    r.leg_int8 = r.top1_int8 = r.mae_int8 = 0.0;
+    r.leg_sim_fp32 = r.top1_sim_fp32 = r.near_sim_fp32 = r.vals_sim_fp32 = r.mae_sim_fp32 = 0.0;
+    r.valid = false;
+    if (!why.empty()) std::fprintf(stderr, "[RunQ15ParityV4] invalid result: %s\n", why.c_str());
+    return r;
+}
 
 static inline Q15ParityRes RunQ15ParityV4(const V4Spec& sp, const std::vector<float>& Pf, const std::vector<Tier1Sample>& val) {
     Q15ParityRes res;
-    if (val.empty()) return res;
+    if (val.empty()) return InvalidQ15ParityRes();
+    InitHostGeoTables();
+    const std::string spec_err = ValidateV4Spec(sp);
+    if (!spec_err.empty()) return InvalidQ15ParityRes("invalid spec: " + spec_err);
+    if (Pf.size() != size_t(sp.total_params))
+        return InvalidQ15ParityRes("parameter count mismatch");
+    for (size_t i = 0; i < Pf.size(); ++i) {
+        if (!std::isfinite(Pf[i]))
+            return InvalidQ15ParityRes("non-finite parameter at index " + std::to_string(i));
+    }
+    for (size_t i = 0; i < val.size(); ++i) {
+        std::string why;
+        if (!ValidateTier1Sample(val[i], &why))
+            return InvalidQ15ParityRes("malformed sample " + std::to_string(i) + ": " + why);
+    }
+
+    // Actual FP32 AVX2 runtime (CpuV4Model::Eval) compared against FP64-simulated arms.
+    CpuV4Model rt_model;
+    try {
+        rt_model.InitFromSpecParams(sp, Pf);
+    } catch (const std::exception& e) {
+        return InvalidQ15ParityRes(std::string("runtime model init failed: ") + e.what());
+    }
+
     std::vector<double> P(Pf.begin(), Pf.end());
-    // Also build per-span symmetric INT8 weights (31.91 KB = 8x BRAMs!) for compression parity test
+    // Per-span symmetric INT8 weights (dequantized to FP64 grid); NOT re-rounded through Q1.15.
     std::vector<double> P8 = P;
     for (const auto& span : sp.spans) {
         double amax = 1e-6;
@@ -2961,22 +3356,66 @@ static inline Q15ParityRes RunQ15ParityV4(const V4Spec& sp, const std::vector<fl
         for (int i = 0; i < span.sz; ++i)
             P8[span.off + i] = double(std::clamp(int32_t(std::llround(P8[span.off + i] * sc)), -127, 127)) * isc;
     }
-    std::printf("\n[BIT-ACCURATE Q1.15 & INT8 PARITY: %s (%d params = %.2f KB Q1.15 / %.2f KB INT8)]\n",
+    std::printf("\n[CPU FP32 RUNTIME + FP64-SIMULATED Q1.15/INT8 PARITY: %s (%d params = %.2f KB Q1.15 / %.2f KB INT8)]\n",
                 sp.name.c_str(), sp.total_params, sp.total_params * 2.0 / 1024.0, sp.total_params * 1.0 / 1024.0);
-    int leg_f=0, t1_f=0, nr_f=0, vs_f=0, leg_q=0, t1_q=0, nr_q=0, vs_q=0, leg_8=0, t1_8=0, nr_8=0, vs_8=0, vn=0;
-    double mae_f=0, mae_q=0, mae_8=0, mne_q=0;
-    #pragma omp parallel for reduction(+:leg_f,t1_f,nr_f,vs_f,leg_q,t1_q,nr_q,vs_q,leg_8,t1_8,nr_8,vs_8,vn,mae_f,mae_q,mae_8) reduction(max:mne_q)
+    int leg_f=0, t1_f=0, nr_f=0, vs_f=0;
+    int leg_sim=0, t1_sim=0, nr_sim=0, vs_sim=0;
+    int leg_q=0, t1_q=0, nr_q=0, vs_q=0;
+    int leg_8=0, t1_8=0, nr_8=0, vs_8=0;
+    int vn=0, nonfinite=0;
+    double mae_f=0, mae_sim=0, mae_q=0, mae_8=0, mne_q=0, max_dv=0, max_dl=0;
+    #pragma omp parallel for reduction(+:leg_f,t1_f,nr_f,vs_f,leg_sim,t1_sim,nr_sim,vs_sim,leg_q,t1_q,nr_q,vs_q,leg_8,t1_8,nr_8,vs_8,vn,nonfinite,mae_f,mae_sim,mae_q,mae_8) reduction(max:mne_q,max_dv,max_dl)
     for (int i = 0; i < int(val.size()); ++i) {
         const auto& sm = val[i];
         uint8_t bd[64]; PackBoardSym(sm.my, sm.opp, 0, bd);
         const uint64_t leg = LegalMovesBitboard(sm.my, sm.opp);
-        double lgf[65], vf=0, mf=0, lgq[65], vq=0, mq=0, lg8[65], v8=0, m8=0, ne=0;
-        ForwardLossFp64V4(sp, P,  bd, sp.K1, sp.K2, nullptr, nullptr, 0, 0, 0, 0, 0, lgf, &vf, &mf, false, nullptr);
-        ForwardLossFp64V4(sp, P,  bd, sp.K1, sp.K2, nullptr, nullptr, 0, 0, 0, 0, 0, lgq, &vq, &mq, true, &ne);
-        ForwardLossFp64V4(sp, P8, bd, sp.K1, sp.K2, nullptr, nullptr, 0, 0, 0, 0, 0, lg8, &v8, &m8, true, nullptr);
+        double lgf[65]{}, lgq[65]{}, lg8[65]{}, lgr[65]{};
+        double vf=0, mf=0, vq=0, mq=0, v8=0, m8=0, vr=0, mr=0, ne=0;
+        // FP64-simulated FP32 reference (non-quantized math, FP64 evaluation)
+        ForwardLossFp64V4(sp, P,  bd, sp.K1, sp.K2, nullptr, nullptr, 0, 0, 0, 0, 0,
+                          lgf, &vf, &mf, false, nullptr, true);
+        // FP64-simulated Q1.15 weights + states/features (nonlinear ops in FP64)
+        ForwardLossFp64V4(sp, P,  bd, sp.K1, sp.K2, nullptr, nullptr, 0, 0, 0, 0, 0,
+                          lgq, &vq, &mq, true, &ne, true);
+        // FP64-simulated INT8 weights + Q1.15 states/features (no weight re-rounding through Q1.15)
+        ForwardLossFp64V4(sp, P8, bd, sp.K1, sp.K2, nullptr, nullptr, 0, 0, 0, 0, 0,
+                          lg8, &v8, &m8, true, nullptr, false);
+
+        bool sample_ok = true;
+        try {
+            Othello8State st; st.my = sm.my; st.opp = sm.opp; st.black_to_move = true;
+            float lgr_f[65]{};
+            float mar_r = 0.0f;
+            CpuV4Model::DumpTap tap{nullptr, nullptr, nullptr, nullptr, nullptr, &mar_r, lgr_f};
+            const PolicyValue pv = rt_model.Eval(st, 1.0f, &tap);
+            vr = double(pv.value);
+            mr = double(mar_r);
+            for (int q = 0; q < 65; ++q) lgr[q] = double(lgr_f[q]);
+        } catch (const std::exception&) {
+            sample_ok = false;
+        }
+        if (!sample_ok) { ++nonfinite; continue; }
+
+        for (int q = 0; q < 65; ++q) {
+            if (!std::isfinite(lgf[q]) || !std::isfinite(lgq[q]) ||
+                !std::isfinite(lg8[q]) || !std::isfinite(lgr[q])) {
+                sample_ok = false;
+                break;
+            }
+            max_dl = std::max(max_dl, std::fabs(lgr[q] - lgf[q]));
+        }
+        if (!std::isfinite(vf) || !std::isfinite(vq) || !std::isfinite(v8) || !std::isfinite(vr) ||
+            !std::isfinite(mf) || !std::isfinite(mq) || !std::isfinite(m8) || !std::isfinite(mr) ||
+            !std::isfinite(ne)) {
+            sample_ok = false;
+        }
+        if (std::isfinite(vr) && std::isfinite(vf))
+            max_dv = std::max(max_dv, std::fabs(vr - vf));
+        if (!sample_ok) { ++nonfinite; continue; }
+
         mne_q = std::max(mne_q, ne);
         auto score = [&](const double lg[65], double v, int& lo, int& t1, int& nr, int& vs, double& ma) {
-            int rtop = int(std::max_element(lg, lg + 65) - lg);
+            const int rtop = int(std::max_element(lg, lg + 65) - lg);
             if (leg ? (rtop < 64 && (leg & (1ULL << rtop))) : (rtop == 64)) ++lo;
             int bsq = -1; double bv = -1e30;
             for (int sq = 0; sq < 64; ++sq) if ((leg & (1ULL << sq)) && lg[sq] > bv) { bv = lg[sq]; bsq = sq; }
@@ -2986,23 +3425,50 @@ static inline Q15ParityRes RunQ15ParityV4(const V4Spec& sp, const std::vector<fl
             if (std::fabs(sm.value) >= 0.15 && ((v > 0) == (sm.value > 0))) ++vs;
         };
         if (std::fabs(sm.value) >= 0.15) ++vn;
-        score(lgf, vf, leg_f, t1_f, nr_f, vs_f, mae_f);
+        score(lgr, vr, leg_f, t1_f, nr_f, vs_f, mae_f);
+        score(lgf, vf, leg_sim, t1_sim, nr_sim, vs_sim, mae_sim);
         score(lgq, vq, leg_q, t1_q, nr_q, vs_q, mae_q);
         score(lg8, v8, leg_8, t1_8, nr_8, vs_8, mae_8);
     }
+    if (nonfinite > 0)
+        return InvalidQ15ParityRes("non-finite outputs in " + std::to_string(nonfinite) + " sample(s)");
+
     const double N = double(val.size());
-    std::printf("  K=%d+%d | FP32 : Leg=%5.1f%% Top1=%5.1f%% Near=%5.1f%% ValS=%5.1f%% MAE=%.3f\n",
-                sp.K1, sp.K2, 100.0*leg_f/N, 100.0*t1_f/N, 100.0*nr_f/N, 100.0*vs_f/std::max(1,vn), mae_f/N);
-    std::printf("        | Q1.15: Leg=%5.1f%% Top1=%5.1f%% Near=%5.1f%% ValS=%5.1f%% MAE=%.3f | max_norm_err=%.2e\n",
-                100.0*leg_q/N, 100.0*t1_q/N, 100.0*nr_q/N, 100.0*vs_q/std::max(1,vn), mae_q/N, mne_q);
-    std::printf("        | INT8 : Leg=%5.1f%% Top1=%5.1f%% Near=%5.1f%% ValS=%5.1f%% MAE=%.3f (weights INT8 + states Q1.15!)\n",
-                100.0*leg_8/N, 100.0*t1_8/N, 100.0*nr_8/N, 100.0*vs_8/std::max(1,vn), mae_8/N);
-    std::fflush(stdout);
-    res.leg_fp32 = 100.0 * leg_f / N; res.top1_fp32 = 100.0 * t1_f / N; res.near_fp32 = 100.0 * nr_f / N;
-    res.vals_fp32 = 100.0 * vs_f / std::max(1, vn); res.mae_fp32 = mae_f / N;
-    res.leg_q15 = 100.0 * leg_q / N; res.top1_q15 = 100.0 * t1_q / N; res.mae_q15 = mae_q / N; res.max_norm_err = mne_q;
-    res.leg_int8 = 100.0 * leg_8 / N; res.top1_int8 = 100.0 * t1_8 / N; res.mae_int8 = mae_8 / N;
+    const double vden = double(std::max(1, vn));
+    res.leg_fp32 = 100.0 * leg_f / N; res.top1_fp32 = 100.0 * t1_f / N;
+    res.near_fp32 = 100.0 * nr_f / N; res.vals_fp32 = 100.0 * vs_f / vden; res.mae_fp32 = mae_f / N;
+    res.leg_q15 = 100.0 * leg_q / N; res.top1_q15 = 100.0 * t1_q / N;
+    res.near_q15 = 100.0 * nr_q / N; res.vals_q15 = 100.0 * vs_q / vden; res.mae_q15 = mae_q / N;
+    res.max_norm_err = mne_q;
+    res.leg_int8 = 100.0 * leg_8 / N; res.top1_int8 = 100.0 * t1_8 / N;
+    res.near_int8 = 100.0 * nr_8 / N; res.vals_int8 = 100.0 * vs_8 / vden; res.mae_int8 = mae_8 / N;
+    res.leg_sim_fp32 = 100.0 * leg_sim / N; res.top1_sim_fp32 = 100.0 * t1_sim / N;
+    res.near_sim_fp32 = 100.0 * nr_sim / N; res.vals_sim_fp32 = 100.0 * vs_sim / vden;
+    res.mae_sim_fp32 = mae_sim / N;
+    res.max_val_diff_fp32_runtime_vs_sim = max_dv;
+    res.max_logit_diff_fp32_runtime_vs_sim = max_dl;
+
+    const double metrics[] = {
+        res.leg_fp32, res.top1_fp32, res.near_fp32, res.vals_fp32, res.mae_fp32,
+        res.leg_q15, res.top1_q15, res.near_q15, res.vals_q15, res.mae_q15, res.max_norm_err,
+        res.leg_int8, res.top1_int8, res.near_int8, res.vals_int8, res.mae_int8,
+        res.leg_sim_fp32, res.top1_sim_fp32, res.near_sim_fp32, res.vals_sim_fp32, res.mae_sim_fp32,
+        res.max_val_diff_fp32_runtime_vs_sim, res.max_logit_diff_fp32_runtime_vs_sim
+    };
+    for (double mv : metrics) {
+        if (!std::isfinite(mv)) return InvalidQ15ParityRes("non-finite aggregate metric");
+    }
     res.valid = true;
+
+    std::printf("  K=%d+%d | FP32 runtime (CpuV4Model::Eval AVX2): Leg=%5.1f%% Top1=%5.1f%% Near=%5.1f%% ValS=%5.1f%% MAE=%.3f\n",
+                sp.K1, sp.K2, res.leg_fp32, res.top1_fp32, res.near_fp32, res.vals_fp32, res.mae_fp32);
+    std::printf("        | FP64-sim FP32 reference            : Leg=%5.1f%% Top1=%5.1f%% Near=%5.1f%% ValS=%5.1f%% MAE=%.3f (max|dV|=%.2e max|dLogit|=%.2e vs runtime)\n",
+                res.leg_sim_fp32, res.top1_sim_fp32, res.near_sim_fp32, res.vals_sim_fp32, res.mae_sim_fp32, max_dv, max_dl);
+    std::printf("        | FP64-sim Q1.15 (Q1.15 weights/states/features; FP64 math): Leg=%5.1f%% Top1=%5.1f%% Near=%5.1f%% ValS=%5.1f%% MAE=%.3f | max_norm_err=%.2e\n",
+                res.leg_q15, res.top1_q15, res.near_q15, res.vals_q15, res.mae_q15, res.max_norm_err);
+    std::printf("        | FP64-sim INT8  (per-span INT8 weights + Q1.15 states/features; FP64 math; no Q1.15 weight re-round): Leg=%5.1f%% Top1=%5.1f%% Near=%5.1f%% ValS=%5.1f%% MAE=%.3f\n",
+                res.leg_int8, res.top1_int8, res.near_int8, res.vals_int8, res.mae_int8);
+    std::fflush(stdout);
     return res;
 }
 

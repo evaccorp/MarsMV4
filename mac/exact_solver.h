@@ -22,15 +22,30 @@ namespace marsv4_mac {
 using namespace marsv4::othello8;
 
 struct ExactEndgameSolver {
+    // TTEntry/TTBucket keep the original 32 B / 64 B layout, but every payload
+    // field is now an atomic so concurrent OpenMP readers/writers never touch
+    // non-atomic memory. Writers serialize per slot through the even/odd
+    // sequence counter; readers are wait-free and validate the sequence with
+    // acquire/release fence semantics.
     struct alignas(32) TTEntry {
-        std::atomic<uint32_t> seq{0};
-        int8_t lo = -64, hi = 64, best_sq = -1;
-        uint8_t emp = 0;
-        uint64_t my = 0, opp = 0;
+        std::atomic<uint64_t> seq{0};
+        std::atomic<uint64_t> my{0};
+        std::atomic<uint64_t> opp{0};
+        std::atomic<int8_t> lo{-64};
+        std::atomic<int8_t> hi{64};
+        std::atomic<int8_t> best_sq{-1};
+        std::atomic<uint8_t> emp{0};
     };
     struct alignas(64) TTBucket {
         TTEntry slot[2];
     };
+    static_assert(sizeof(TTEntry) == 32, "TTEntry layout/size changed");
+    static_assert(alignof(TTEntry) == 32, "TTEntry alignment changed");
+    static_assert(sizeof(TTBucket) == 64, "TTBucket layout/size changed");
+    static_assert(alignof(TTBucket) == 64, "TTBucket alignment changed");
+    static_assert(std::atomic<uint64_t>::is_always_lock_free, "TT requires lock-free 64-bit atomics");
+    static_assert(std::atomic<int8_t>::is_always_lock_free, "TT requires lock-free 8-bit atomics");
+    static_assert(std::atomic<uint8_t>::is_always_lock_free, "TT requires lock-free 8-bit atomics");
     static constexpr size_t kTTBuckets = 1u << 22;
     static constexpr uint64_t kCorners = 0x8100000000000081ULL;
     static constexpr uint64_t kQuad[4] = {
@@ -167,20 +182,12 @@ struct ExactEndgameSolver {
 
     void ClearTT() {
         for (auto& b : tt) {
-            for (int k = 0; k < 2; ++k) {
-                b.slot[k].seq.store(0, std::memory_order_relaxed);
-                b.slot[k].my = 0; b.slot[k].opp = 0;
-                b.slot[k].lo = -64; b.slot[k].hi = 64;
-                b.slot[k].best_sq = -1; b.slot[k].emp = 0;
-            }
+            ClearSlot(b.slot[0]);
+            ClearSlot(b.slot[1]);
         }
         for (auto& b : mpc_tt) {
-            for (int k = 0; k < 2; ++k) {
-                b.slot[k].seq.store(0, std::memory_order_relaxed);
-                b.slot[k].my = 0; b.slot[k].opp = 0;
-                b.slot[k].lo = -64; b.slot[k].hi = 64;
-                b.slot[k].best_sq = -1; b.slot[k].emp = 0;
-            }
+            ClearSlot(b.slot[0]);
+            ClearSlot(b.slot[1]);
         }
     }
 
@@ -273,14 +280,22 @@ struct ExactEndgameSolver {
         return size_t(h) & (kTTBuckets - 1);
     }
 
+    // Reader half of the seqlock. All payload loads are relaxed atomics; the
+    // acquire load of seq and the acquire fence before the re-check prevent a
+    // reader from accepting payload torn across a concurrent writer. The
+    // seqlock sequence is monotonically increasing (never reset) to avoid ABA.
     static inline bool ReadSlot(const TTEntry& e, uint64_t my, uint64_t opp, int& lo, int& hi, int& bsq) {
-        const uint32_t s1 = e.seq.load(std::memory_order_acquire);
-        if (s1 & 1u) return false;
-        const uint64_t em = e.my, eo = e.opp;
-        const int8_t elo = e.lo, ehi = e.hi, ebsq = e.best_sq;
+        const uint64_t s1 = e.seq.load(std::memory_order_acquire);
+        if (s1 & 1ULL) return false;
+        const uint64_t em = e.my.load(std::memory_order_relaxed);
+        const uint64_t eo = e.opp.load(std::memory_order_relaxed);
+        const int elo = int(e.lo.load(std::memory_order_relaxed));
+        const int ehi = int(e.hi.load(std::memory_order_relaxed));
+        const int ebsq = int(e.best_sq.load(std::memory_order_relaxed));
         std::atomic_thread_fence(std::memory_order_acquire);
         if (e.seq.load(std::memory_order_relaxed) != s1) return false;
         if (em != my || eo != opp) return false;
+        if (elo > ehi) return false; // never consume an inverted bound interval
         lo = elo; hi = ehi; bsq = ebsq;
         return true;
     }
@@ -297,28 +312,143 @@ struct ExactEndgameSolver {
         return false;
     }
 
-    static inline void WriteSlot(TTEntry& e, uint64_t my, uint64_t opp, int new_lo, int new_hi, int bsq, uint8_t emp) {
-        uint32_t s1 = e.seq.load(std::memory_order_relaxed);
-        if (s1 & 1u) return;
-        if (!e.seq.compare_exchange_strong(s1, s1 + 1, std::memory_order_acquire, std::memory_order_relaxed)) return;
-        if (e.my == my && e.opp == opp) {
-            if (new_lo > e.lo) e.lo = int8_t(new_lo);
-            if (new_hi < e.hi) e.hi = int8_t(new_hi);
-            if (bsq >= 0)      e.best_sq = int8_t(bsq);
-            if (emp > e.emp)   e.emp = emp;
-        } else {
-            e.my = my; e.opp = opp;
-            e.lo = int8_t(new_lo); e.hi = int8_t(new_hi); e.best_sq = int8_t(bsq); e.emp = emp;
+    // Writer half of the seqlock. The slot is held odd while payload is
+    // updated; acquire on the CAS synchronizes with the previous writer's
+    // release store so merges see the latest bounds. The release fence after
+    // publishing the odd sequence orders that marker before the payload stores
+    // (ARM64 requires StoreStore ordering here), and UnlockEntry publishes the
+    // completed payload with a release store.
+    static inline void LockEntry(TTEntry& e, uint64_t& s1) {
+        for (;;) {
+            uint64_t s = e.seq.load(std::memory_order_relaxed);
+            if (s & 1ULL) continue;
+            if (e.seq.compare_exchange_weak(s, s + 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+                s1 = s;
+                break;
+            }
         }
+        std::atomic_thread_fence(std::memory_order_release);
+    }
+
+    static inline void UnlockEntry(TTEntry& e, uint64_t s1) {
         e.seq.store(s1 + 2, std::memory_order_release);
+    }
+
+    // Merge bounds only when lo <= hi. Returns false if intersecting the
+    // stored interval with [new_lo, new_hi] would invert it (possible across
+    // MPC bound writes); the caller then replaces with valid new bounds or
+    // leaves the slot alone. Never leaves a merged lo > hi in the entry.
+    static inline bool MergeSlotLocked(TTEntry& e, int new_lo, int new_hi, int bsq, uint8_t emp) {
+        int lo = int(e.lo.load(std::memory_order_relaxed));
+        int hi = int(e.hi.load(std::memory_order_relaxed));
+        int b  = int(e.best_sq.load(std::memory_order_relaxed));
+        int em = int(e.emp.load(std::memory_order_relaxed));
+        if (new_lo > lo) lo = new_lo;
+        if (new_hi < hi) hi = new_hi;
+        if (lo > hi) return false;
+        if (bsq >= 0)    b = bsq;
+        if (int(emp) > em) em = int(emp);
+        e.lo.store(int8_t(lo), std::memory_order_relaxed);
+        e.hi.store(int8_t(hi), std::memory_order_relaxed);
+        e.best_sq.store(int8_t(b), std::memory_order_relaxed);
+        e.emp.store(uint8_t(em), std::memory_order_relaxed);
+        return true;
+    }
+
+    static inline void ResetSlotLocked(TTEntry& e) {
+        e.my.store(0, std::memory_order_relaxed);
+        e.opp.store(0, std::memory_order_relaxed);
+        e.lo.store(int8_t(-64), std::memory_order_relaxed);
+        e.hi.store(int8_t(64), std::memory_order_relaxed);
+        e.best_sq.store(int8_t(-1), std::memory_order_relaxed);
+        e.emp.store(uint8_t(0), std::memory_order_relaxed);
+    }
+
+    // Replace only the payload of an entry whose key already matched while
+    // keeping the keys intact. Requires valid bounds new_lo <= new_hi.
+    static inline void ReplacePayloadLocked(TTEntry& e, int new_lo, int new_hi, int bsq, uint8_t emp) {
+        int b  = int(e.best_sq.load(std::memory_order_relaxed));
+        int em = int(e.emp.load(std::memory_order_relaxed));
+        if (bsq >= 0) b = bsq;
+        if (int(emp) > em) em = int(emp);
+        e.lo.store(int8_t(new_lo), std::memory_order_relaxed);
+        e.hi.store(int8_t(new_hi), std::memory_order_relaxed);
+        e.best_sq.store(int8_t(b), std::memory_order_relaxed);
+        e.emp.store(uint8_t(em), std::memory_order_relaxed);
+    }
+
+    static inline void WriteSlotLocked(TTEntry& e, uint64_t my, uint64_t opp, int new_lo, int new_hi, int bsq, uint8_t emp) {
+        if (e.my.load(std::memory_order_relaxed) == my &&
+            e.opp.load(std::memory_order_relaxed) == opp) {
+            if (MergeSlotLocked(e, new_lo, new_hi, bsq, emp)) return;
+            if (new_lo <= new_hi) ReplacePayloadLocked(e, new_lo, new_hi, bsq, emp);
+            else                  ResetSlotLocked(e); // never keep an inverted/invalid interval
+            return;
+        }
+        if (new_lo > new_hi) return; // refuse to store an invalid bound interval
+        e.my.store(my, std::memory_order_relaxed);
+        e.opp.store(opp, std::memory_order_relaxed);
+        e.lo.store(int8_t(new_lo), std::memory_order_relaxed);
+        e.hi.store(int8_t(new_hi), std::memory_order_relaxed);
+        e.best_sq.store(int8_t(bsq), std::memory_order_relaxed);
+        e.emp.store(emp, std::memory_order_relaxed);
+    }
+
+    static inline void WriteSlot(TTEntry& e, uint64_t my, uint64_t opp, int new_lo, int new_hi, int bsq, uint8_t emp) {
+        uint64_t s1;
+        LockEntry(e, s1);
+        WriteSlotLocked(e, my, opp, new_lo, new_hi, bsq, emp);
+        UnlockEntry(e, s1);
     }
 
     inline void StoreTT(size_t h, uint64_t my, uint64_t opp, int new_lo, int new_hi, int bsq, int emp, bool is_mpc = false) {
         TTBucket& bk = (is_mpc && emp >= 12) ? mpc_tt[h & (kMpcTTBuckets - 1)] : tt[h];
-        if (bk.slot[0].my == my && bk.slot[0].opp == opp) { WriteSlot(bk.slot[0], my, opp, new_lo, new_hi, bsq, uint8_t(emp)); return; }
-        if (bk.slot[1].my == my && bk.slot[1].opp == opp) { WriteSlot(bk.slot[1], my, opp, new_lo, new_hi, bsq, uint8_t(emp)); return; }
-        if (emp >= int(bk.slot[0].emp)) WriteSlot(bk.slot[0], my, opp, new_lo, new_hi, bsq, uint8_t(emp));
-        else                            WriteSlot(bk.slot[1], my, opp, new_lo, new_hi, bsq, uint8_t(emp));
+        // Lock both slots in slot order (writers only, so no deadlock) and do
+        // every key comparison under the locks; no unlocked payload compare.
+        uint64_t s0, s1;
+        LockEntry(bk.slot[0], s0);
+        if (bk.slot[0].my.load(std::memory_order_relaxed) == my &&
+            bk.slot[0].opp.load(std::memory_order_relaxed) == opp) {
+            WriteSlotLocked(bk.slot[0], my, opp, new_lo, new_hi, bsq, uint8_t(emp));
+            UnlockEntry(bk.slot[0], s0);
+            return;
+        }
+        LockEntry(bk.slot[1], s1);
+        if (bk.slot[1].my.load(std::memory_order_relaxed) == my &&
+            bk.slot[1].opp.load(std::memory_order_relaxed) == opp) {
+            WriteSlotLocked(bk.slot[1], my, opp, new_lo, new_hi, bsq, uint8_t(emp));
+            UnlockEntry(bk.slot[1], s1);
+            UnlockEntry(bk.slot[0], s0);
+            return;
+        }
+        // Replacement policy: keep the original depth-based victim choice;
+        // both slots' keys are already known to differ under their locks.
+        const int e0 = int(bk.slot[0].emp.load(std::memory_order_relaxed));
+        if (emp >= e0) WriteSlotLocked(bk.slot[0], my, opp, new_lo, new_hi, bsq, uint8_t(emp));
+        else           WriteSlotLocked(bk.slot[1], my, opp, new_lo, new_hi, bsq, uint8_t(emp));
+        UnlockEntry(bk.slot[1], s1);
+        UnlockEntry(bk.slot[0], s0);
+    }
+
+    static inline void ClearSlot(TTEntry& e) {
+        // Fast path: skip slots that are already empty/default. The acquire
+        // fence before re-reading seq pairs with a concurrent writer's release
+        // store; if seq changed, fall through to the locked clear path.
+        const uint64_t s0 = e.seq.load(std::memory_order_relaxed);
+        if (!(s0 & 1ULL) &&
+            e.my.load(std::memory_order_relaxed) == 0 &&
+            e.opp.load(std::memory_order_relaxed) == 0 &&
+            int(e.lo.load(std::memory_order_relaxed)) == -64 &&
+            int(e.hi.load(std::memory_order_relaxed)) == 64 &&
+            int(e.best_sq.load(std::memory_order_relaxed)) == -1 &&
+            int(e.emp.load(std::memory_order_relaxed)) == 0) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (e.seq.load(std::memory_order_relaxed) == s0) return;
+        }
+        uint64_t s1;
+        LockEntry(e, s1);
+        ResetSlotLocked(e);
+        UnlockEntry(e, s1);
     }
 
     static inline int Eval1(uint64_t my, uint64_t /*opp*/, int sq) {
@@ -468,6 +598,39 @@ struct ExactEndgameSolver {
         return -Eval5(opp, my, -beta, -alpha, emp_bb, true, loc_nodes);
     }
 
+    // Timeout / abort plumbing. When abort_flag is null, every check is a
+    // cheap null test; when set, the flag is polled per node and the clock is
+    // sampled every 256 nodes so timed searches also stop promptly inside the
+    // shallow evaluation and ordering helpers.
+    struct AbortState {
+        const std::atomic<bool>* flag = nullptr;
+        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+        mutable uint64_t ticks = 0;
+
+        inline bool aborted() const {
+            return flag && flag->load(std::memory_order_relaxed);
+        }
+        inline bool poll() const {
+            if (!flag) return false;
+            if (flag->load(std::memory_order_relaxed)) return true;
+            if ((ticks++ & 255ULL) == 0ULL &&
+                std::chrono::steady_clock::now() >= deadline) {
+                const_cast<std::atomic<bool>*>(flag)->store(true, std::memory_order_relaxed);
+                return true;
+            }
+            return false;
+        }
+    };
+
+    static inline std::chrono::steady_clock::time_point DeadlineAfterMs(double timeout_ms) {
+        if (!(timeout_ms > 0.0)) return std::chrono::steady_clock::time_point::max();
+        const double us_d = timeout_ms * 1000.0;
+        constexpr double kMaxUs = 1.0e15; // ~31.7 years; fits steady_clock ns span
+        int64_t us = (us_d >= kMaxUs) ? int64_t(kMaxUs) : int64_t(us_d);
+        if (us < 1) us = 1; // positive sub-microsecond timeouts never truncate to 0
+        return std::chrono::steady_clock::now() + std::chrono::microseconds(us);
+    }
+
     static inline int FastDiscEval16(uint64_t my, uint64_t opp, int emp) {
         const uint64_t occ   = my | opp;
         const uint64_t my_l  = LegalMovesSimd(my, opp);
@@ -487,13 +650,16 @@ struct ExactEndgameSolver {
         return -50 + 104 * d_cor + 27 * d_stab - 39 * d_x - 23 * d_c + 44 * d_mob + 59 * d_cmob - 12 * d_disc;
     }
 
-    static inline int ShallowEvalAB16(uint64_t my, uint64_t opp, int alpha16, int beta16, int d, int emp, bool prev_pass = false) {
+    static inline int ShallowEvalAB16(uint64_t my, uint64_t opp, int alpha16, int beta16, int d, int emp,
+                                      bool prev_pass = false, const AbortState* abort = nullptr) {
+        if (abort && abort->poll()) return 0;
         if (emp == 0) return 16 * (__builtin_popcountll(my) - __builtin_popcountll(opp));
         if (d <= 0) return FastDiscEval16(my, opp, emp);
         const uint64_t leg = LegalMovesSimd(my, opp);
         if (!leg) {
             if (prev_pass) return 16 * (__builtin_popcountll(my) - __builtin_popcountll(opp));
-            return -ShallowEvalAB16(opp, my, -beta16, -alpha16, d, emp, true);
+            const int r = -ShallowEvalAB16(opp, my, -beta16, -alpha16, d, emp, true, abort);
+            return (abort && abort->aborted()) ? 0 : r;
         }
         uint64_t ord[2] = { leg & kCorners, leg & ~kCorners };
         int best = -2048;
@@ -502,7 +668,8 @@ struct ExactEndgameSolver {
             while (rem) {
                 const int sq = __builtin_ctzll(rem); rem &= rem - 1;
                 const uint64_t fl = FlipsSimd(my, opp, sq);
-                const int v = -ShallowEvalAB16(opp & ~fl, my | (1ULL << sq) | fl, -beta16, -alpha16, d - 1, emp - 1, false);
+                const int v = -ShallowEvalAB16(opp & ~fl, my | (1ULL << sq) | fl, -beta16, -alpha16, d - 1, emp - 1, false, abort);
+                if (abort && abort->aborted()) return 0;
                 if (v > best) best = v;
                 if (v > alpha16) { alpha16 = v; if (alpha16 >= beta16) return best; }
             }
@@ -510,7 +677,9 @@ struct ExactEndgameSolver {
         return best;
     }
 
-    static inline int ShallowOrder2(uint64_t n_opp, uint64_t n_my, int sq, uint64_t occ, uint64_t odd_m) {
+    static inline int ShallowOrder2(uint64_t n_opp, uint64_t n_my, int sq, uint64_t occ, uint64_t odd_m,
+                                    const AbortState* abort = nullptr) {
+        if (abort && abort->poll()) return 0;
         const uint64_t ol = LegalMovesSimd(n_opp, n_my);
         if (!ol) return 3000 + StaticSqBonus(sq, occ);
         const int mob_pen = 32 * __builtin_popcountll(ol) + 110 * __builtin_popcountll(ol & kCorners);
@@ -518,6 +687,7 @@ struct ExactEndgameSolver {
         const uint64_t occ2 = n_opp | n_my;
         uint64_t rr = ol;
         while (rr) {
+            if (abort && abort->poll()) return 0;
             const int rsq = __builtin_ctzll(rr); rr &= rr - 1;
             const uint64_t rfl = FlipsSimd(n_opp, n_my, rsq);
             const uint64_t gm = n_my & ~rfl, go = n_opp | (1ULL << rsq) | rfl;
@@ -529,11 +699,14 @@ struct ExactEndgameSolver {
         return StaticSqBonus(sq, occ) + (((1ULL << sq) & odd_m) ? 70 : 0) - mob_pen - worst_for_me;
     }
 
-    static inline int ShallowAB(uint64_t my, uint64_t opp, int alpha, int beta, int d) {
-        return ShallowEvalAB16(my, opp, alpha, beta, d, __builtin_popcountll(~(my | opp)), false);
+    static inline int ShallowAB(uint64_t my, uint64_t opp, int alpha, int beta, int d,
+                                const AbortState* abort = nullptr) {
+        return ShallowEvalAB16(my, opp, alpha, beta, d, __builtin_popcountll(~(my | opp)), false, abort);
     }
 
-    int NegaMax(uint64_t my, uint64_t opp, int alpha, int beta, int emp, bool prev_pass, uint64_t& loc_nodes, float mpc_z = 0.0f) {
+    int NegaMax(uint64_t my, uint64_t opp, int alpha, int beta, int emp, bool prev_pass, uint64_t& loc_nodes,
+                float mpc_z = 0.0f, const AbortState* abort = nullptr) {
+        if (abort && abort->poll()) return 0;
         if (emp == 0) { ++loc_nodes; return __builtin_popcountll(my) - __builtin_popcountll(opp); }
         const uint64_t emp_bb = ~(my | opp);
         if (emp == 1) { ++loc_nodes; return Eval1(my, opp, __builtin_ctzll(emp_bb)); }
@@ -556,7 +729,8 @@ struct ExactEndgameSolver {
         const uint64_t leg = LegalMovesSimd(my, opp);
         if (!leg) {
             if (prev_pass) return __builtin_popcountll(my) - __builtin_popcountll(opp);
-            return -NegaMax(opp, my, -beta, -alpha, emp, true, loc_nodes, mpc_z);
+            const int v = -NegaMax(opp, my, -beta, -alpha, emp, true, loc_nodes, mpc_z, abort);
+            return (abort && abort->aborted()) ? 0 : v;
         }
 
         const uint64_t occ = my | opp;
@@ -581,6 +755,7 @@ struct ExactEndgameSolver {
             for (int g = 0; g < 3; ++g) {
                 uint64_t rem = ord[g];
                 while (rem) {
+                    if (abort && abort->poll()) return 0;
                     const int sq = __builtin_ctzll(rem); rem &= rem - 1;
                     const uint64_t fl = FlipsSimd(my, opp, sq);
                     const int val = -Eval5(opp & ~fl, my | (1ULL << sq) | fl, -beta, -alpha, emp_bb ^ (1ULL << sq), false, loc_nodes);
@@ -612,14 +787,22 @@ struct ExactEndgameSolver {
             const double sigma = (sd == 4) ? (4.8 + 0.28 * double(emp - 4)) : (6.8 + 0.35 * double(emp - 2));
             const int margin = int(std::ceil(double(mpc_z) * sigma * 16.0));
             const int b16 = beta * 16 + margin;
-            if (b16 <= 1024 && ShallowEvalAB16(my, opp, b16 - 1, b16, sd, emp, false) >= b16) {
-                StoreTT(h, my, opp, beta, 64, tt_mv, emp, true);
-                return beta;
+            if (b16 <= 1024) {
+                const int se = ShallowEvalAB16(my, opp, b16 - 1, b16, sd, emp, false, abort);
+                if (abort && abort->aborted()) return 0;
+                if (se >= b16) {
+                    StoreTT(h, my, opp, beta, 64, tt_mv, emp, true);
+                    return beta;
+                }
             }
             const int a16 = alpha * 16 - margin;
-            if (a16 >= -1024 && ShallowEvalAB16(my, opp, a16, a16 + 1, sd, emp, false) <= a16) {
-                StoreTT(h, my, opp, -64, alpha, tt_mv, emp, true);
-                return alpha;
+            if (a16 >= -1024) {
+                const int se = ShallowEvalAB16(my, opp, a16, a16 + 1, sd, emp, false, abort);
+                if (abort && abort->aborted()) return 0;
+                if (se <= a16) {
+                    StoreTT(h, my, opp, -64, alpha, tt_mv, emp, true);
+                    return alpha;
+                }
             }
         }
 
@@ -628,7 +811,8 @@ struct ExactEndgameSolver {
         bool searched_first = false;
         if (tt_mv >= 0 && (leg & (1ULL << tt_mv))) {
             const uint64_t fl = FlipsSimd(my, opp, tt_mv);
-            const int val = -NegaMax(opp & ~fl, my | (1ULL << tt_mv) | fl, -beta, -alpha, emp - 1, false, loc_nodes, mpc_z);
+            const int val = -NegaMax(opp & ~fl, my | (1ULL << tt_mv) | fl, -beta, -alpha, emp - 1, false, loc_nodes, mpc_z, abort);
+            if (abort && abort->aborted()) return 0;
             best = val; best_sq = tt_mv; searched_first = true;
             if (val > alpha) alpha = val;
             if (alpha >= beta) { StoreTT(h, my, opp, best, 64, tt_mv, emp, is_mpc); return best; }
@@ -654,18 +838,24 @@ struct ExactEndgameSolver {
                 mvs[j + 1] = mv; scs[j + 1] = sc;
             }
             for (int i = 0; i < nm; ++i) {
+                if (abort && abort->poll()) return 0;
                 const int sq = mvs[i];
                 const uint64_t fl = FlipsSimd(my, opp, sq);
                 const uint64_t nm_b = my | (1ULL << sq) | fl, no_b = opp & ~fl;
                 int val;
-                if (!searched_first && i == 0) val = -NegaMax(no_b, nm_b, -beta, -alpha, 6, false, loc_nodes, mpc_z);
+                if (!searched_first && i == 0) val = -NegaMax(no_b, nm_b, -beta, -alpha, 6, false, loc_nodes, mpc_z, abort);
                 else {
-                    val = -NegaMax(no_b, nm_b, -alpha - 1, -alpha, 6, false, loc_nodes, mpc_z);
-                    if (val > alpha && val < beta) val = -NegaMax(no_b, nm_b, -beta, -val, 6, false, loc_nodes, mpc_z);
+                    val = -NegaMax(no_b, nm_b, -alpha - 1, -alpha, 6, false, loc_nodes, mpc_z, abort);
+                    if (abort && abort->aborted()) return 0;
+                    if (val > alpha && val < beta) {
+                        val = -NegaMax(no_b, nm_b, -beta, -val, 6, false, loc_nodes, mpc_z, abort);
+                    }
                 }
+                if (abort && abort->aborted()) return 0;
                 if (val > best) { best = val; best_sq = sq; }
                 if (val > alpha) { alpha = val; if (alpha >= beta) break; }
             }
+            if (abort && abort->aborted()) return 0;
             StoreTT(h, my, opp, (best > orig_a) ? best : -64, (best < orig_b) ? best : 64, best_sq, 7, is_mpc);
             return best;
         }
@@ -710,16 +900,22 @@ struct ExactEndgameSolver {
         }
 
         for (int i = 0; i < nm; ++i) {
+            if (abort && abort->poll()) return 0;
             int val;
-            if (!searched_first && i == 0) val = -NegaMax(ch_opp[i], ch_my[i], -beta, -alpha, emp - 1, false, loc_nodes, mpc_z);
+            if (!searched_first && i == 0) val = -NegaMax(ch_opp[i], ch_my[i], -beta, -alpha, emp - 1, false, loc_nodes, mpc_z, abort);
             else {
-                val = -NegaMax(ch_opp[i], ch_my[i], -alpha - 1, -alpha, emp - 1, false, loc_nodes, mpc_z);
-                if (val > alpha && val < beta) val = -NegaMax(ch_opp[i], ch_my[i], -beta, -val, emp - 1, false, loc_nodes, mpc_z);
+                val = -NegaMax(ch_opp[i], ch_my[i], -alpha - 1, -alpha, emp - 1, false, loc_nodes, mpc_z, abort);
+                if (abort && abort->aborted()) return 0;
+                if (val > alpha && val < beta) {
+                    val = -NegaMax(ch_opp[i], ch_my[i], -beta, -val, emp - 1, false, loc_nodes, mpc_z, abort);
+                }
             }
+            if (abort && abort->aborted()) return 0;
             if (val > best) { best = val; best_sq = mvs[i]; }
             if (val > alpha) alpha = val;
             if (alpha >= beta) break;
         }
+        if (abort && abort->aborted()) return 0;
         StoreTT(h, my, opp, (best > orig_a) ? best : -64, (best < orig_b) ? best : 64, best_sq, emp, is_mpc);
         return best;
     }
@@ -728,25 +924,20 @@ struct ExactEndgameSolver {
                     const std::atomic<bool>* abort_flag = nullptr,
                     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
                     const float* ply1_vals = nullptr, float mpc_z = 0.0f) {
-        if (abort_flag && abort_flag->load(std::memory_order_relaxed)) return 0;
+        AbortState ab{abort_flag, deadline};
+        if (ab.poll()) return 0;
         if (emp < 14 || num_threads <= 1) {
-            if (abort_flag && emp >= 11 && std::chrono::steady_clock::now() >= deadline) {
-                const_cast<std::atomic<bool>*>(abort_flag)->store(true, std::memory_order_relaxed);
-                return 0;
-            }
             uint64_t ln = 0;
-            const int v = NegaMax(my, opp, alpha, beta, emp, prev_pass, ln, mpc_z);
+            const int v = NegaMax(my, opp, alpha, beta, emp, prev_pass, ln, mpc_z, abort_flag ? &ab : nullptr);
             nodes.fetch_add(ln, std::memory_order_relaxed);
+            if (abort_flag && ab.aborted()) return 0;
             return v;
-        }
-        if (abort_flag && std::chrono::steady_clock::now() >= deadline) {
-            const_cast<std::atomic<bool>*>(abort_flag)->store(true, std::memory_order_relaxed);
-            return 0;
         }
         const uint64_t leg = LegalMovesSimd(my, opp);
         if (!leg) {
             if (prev_pass) return __builtin_popcountll(my) - __builtin_popcountll(opp);
-            return -NegaMaxTask(opp, my, -beta, -alpha, emp, true, abort_flag, deadline, nullptr, mpc_z);
+            const int v = -NegaMaxTask(opp, my, -beta, -alpha, emp, true, abort_flag, deadline, nullptr, mpc_z);
+            return (abort_flag && abort_flag->load(std::memory_order_relaxed)) ? 0 : v;
         }
         {
             const uint64_t occ = my | opp;
@@ -781,14 +972,22 @@ struct ExactEndgameSolver {
             const double sigma = (sd == 5) ? (4.0 + 0.24 * double(emp - 5)) : (4.8 + 0.28 * double(emp - 4));
             const int margin = int(std::ceil(double(mpc_z) * sigma * 16.0));
             const int b16 = beta * 16 + margin;
-            if (b16 <= 1024 && ShallowEvalAB16(my, opp, b16 - 1, b16, sd, emp, false) >= b16) {
-                StoreTT(h, my, opp, beta, 64, tt_mv, emp, true);
-                return beta;
+            if (b16 <= 1024) {
+                const int se = ShallowEvalAB16(my, opp, b16 - 1, b16, sd, emp, false, abort_flag ? &ab : nullptr);
+                if (abort_flag && ab.aborted()) return 0;
+                if (se >= b16) {
+                    StoreTT(h, my, opp, beta, 64, tt_mv, emp, true);
+                    return beta;
+                }
             }
             const int a16 = alpha * 16 - margin;
-            if (a16 >= -1024 && ShallowEvalAB16(my, opp, a16, a16 + 1, sd, emp, false) <= a16) {
-                StoreTT(h, my, opp, -64, alpha, tt_mv, emp, true);
-                return alpha;
+            if (a16 >= -1024) {
+                const int se = ShallowEvalAB16(my, opp, a16, a16 + 1, sd, emp, false, abort_flag ? &ab : nullptr);
+                if (abort_flag && ab.aborted()) return 0;
+                if (se <= a16) {
+                    StoreTT(h, my, opp, -64, alpha, tt_mv, emp, true);
+                    return alpha;
+                }
             }
         }
 
@@ -813,12 +1012,17 @@ struct ExactEndgameSolver {
         uint64_t ch_my[36], ch_opp[36];
         const uint64_t odd_m = (emp <= 14) ? OddParityMask(~(my | opp)) : 0ULL;
         while (rem) {
+            if (abort_flag && ab.poll()) return 0;
             const int sq = __builtin_ctzll(rem); rem &= rem - 1;
             const uint64_t fl = FlipsSimd(my, opp, sq);
             const uint64_t n_my = my | (1ULL << sq) | fl, n_opp = opp & ~fl;
             int clo, chi, cbsq;
             if (ProbeTT(Hash(n_opp, n_my), n_opp, n_my, clo, chi, cbsq, is_mpc)) {
-                if (-chi >= beta) { StoreTT(h, my, opp, -chi, 64, sq, emp, is_mpc); return -chi; }
+                if (-chi >= beta) {
+                    if (abort_flag && ab.aborted()) return 0;
+                    StoreTT(h, my, opp, -chi, 64, sq, emp, is_mpc);
+                    return -chi;
+                }
                 if (-clo <= alpha) { if (-clo > best) { best = -clo; best_sq = sq; } continue; }
                 int sc = 6000 - 40 * chi - 20 * clo;
                 mvs[nm] = sq; scs[nm] = sc; ch_my[nm] = n_my; ch_opp[nm] = n_opp; ++nm;
@@ -826,9 +1030,13 @@ struct ExactEndgameSolver {
             }
             int sc = 0;
             if (ply1_vals && ply1_vals[sq] > -1.5f) sc = int(10000.0f * (-ply1_vals[sq]));
-            else if (emp >= 19) sc = -ShallowAB(n_opp, n_my, -100000, 100000, 2);
-            else if (emp >= 17) sc = ShallowOrder2(n_opp, n_my, sq, my | opp, odd_m);
-            else {
+            else if (emp >= 19) {
+                sc = -ShallowAB(n_opp, n_my, -100000, 100000, 2, abort_flag ? &ab : nullptr);
+                if (abort_flag && ab.aborted()) return 0;
+            } else if (emp >= 17) {
+                sc = ShallowOrder2(n_opp, n_my, sq, my | opp, odd_m, abort_flag ? &ab : nullptr);
+                if (abort_flag && ab.aborted()) return 0;
+            } else {
                 const uint64_t bit = 1ULL << sq;
                 sc += StaticSqBonus(sq, my | opp) / 2;
                 if (bit & odd_m) sc += 120;
@@ -839,6 +1047,7 @@ struct ExactEndgameSolver {
             mvs[nm] = sq; scs[nm] = sc; ch_my[nm] = n_my; ch_opp[nm] = n_opp; ++nm;
         }
         if (nm == 0) {
+            if (abort_flag && ab.aborted()) return 0;
             StoreTT(h, my, opp, (best > orig_a) ? best : -64, (best < orig_b) ? best : 64, best_sq, emp, is_mpc);
             return best;
         }
@@ -887,26 +1096,27 @@ struct ExactEndgameSolver {
                         int a = shared_a.load(std::memory_order_acquire);
                         if (a < beta) {
                             int val = -NegaMaxTask(co, cm, -a - 1, -a, emp - 1, false, abort_flag, deadline, nullptr, mpc_z);
-                            if (val > a && val < beta && !cutoff.load(std::memory_order_acquire) &&
-                                !(abort_flag && abort_flag->load(std::memory_order_relaxed))) {
-                                val = -NegaMaxTask(co, cm, -beta, -val, emp - 1, false, abort_flag, deadline, nullptr, mpc_z);
-                            }
                             if (!(abort_flag && abort_flag->load(std::memory_order_relaxed))) {
-                                while (lock.test_and_set(std::memory_order_acquire)) {}
-                                if (val > best) { best = val; best_sq = mv; }
-                                int cur = shared_a.load(std::memory_order_relaxed);
-                                if (val > cur) {
-                                    shared_a.store(val, std::memory_order_release);
-                                    if (val >= beta) cutoff.store(true, std::memory_order_release);
+                                if (val > a && val < beta && !cutoff.load(std::memory_order_acquire)) {
+                                    val = -NegaMaxTask(co, cm, -beta, -val, emp - 1, false, abort_flag, deadline, nullptr, mpc_z);
                                 }
-                                lock.clear(std::memory_order_release);
+                                if (!(abort_flag && abort_flag->load(std::memory_order_relaxed))) {
+                                    while (lock.test_and_set(std::memory_order_acquire)) {}
+                                    if (val > best) { best = val; best_sq = mv; }
+                                    int cur = shared_a.load(std::memory_order_relaxed);
+                                    if (val > cur) {
+                                        shared_a.store(val, std::memory_order_release);
+                                        if (val >= beta) cutoff.store(true, std::memory_order_release);
+                                    }
+                                    lock.clear(std::memory_order_release);
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        if (abort_flag && abort_flag->load(std::memory_order_relaxed)) return 0;
+        if (abort_flag && (ab.aborted() || ab.poll())) return 0;
         StoreTT(h, my, opp, (best > orig_a) ? best : -64, (best < orig_b) ? best : 64, best_sq, emp, is_mpc);
         return best;
     }
@@ -960,35 +1170,140 @@ struct ExactEndgameSolver {
         return nm;
     }
 
+    // Solves the exact score and best move. timeout_ms <= 0 disables the
+    // deadline (backward compatible). out_timed_out (optional) is set true
+    // whenever the deadline/abort path is taken, false otherwise. On timeout,
+    // returns the best move from root searches that completed before the
+    // deadline with their exact score; if none completed, returns an exact
+    // root TT move/score when available, otherwise the best-known legal
+    // fallback move (WDL move with sign bound if proven, else best-ordered
+    // legal move with score 0). Incomplete results are never stored as exact
+    // TT entries, and a WDL pre-search timeout is never treated as a proven
+    // exact draw/score.
     int SolveBestMove(const Othello8State& st, int& out_score, const float* policy_logits = nullptr,
-                      const float* child_vals = nullptr) {
+                      const float* child_vals = nullptr, double timeout_ms = 0.0,
+                      bool* out_timed_out = nullptr) {
+        if (out_timed_out) *out_timed_out = false;
         nodes.store(0, std::memory_order_relaxed);
+        const bool timed = (timeout_ms > 0.0);
+        const auto deadline = DeadlineAfterMs(timeout_ms);
+        std::atomic<bool> abort_flag{false};
+        const std::atomic<bool>* abp = timed ? &abort_flag : nullptr;
+        auto timed_out = [&]() -> bool {
+            if (!timed) return false;
+            if (abort_flag.load(std::memory_order_relaxed)) return true;
+            if (std::chrono::steady_clock::now() >= deadline) {
+                abort_flag.store(true, std::memory_order_relaxed);
+                return true;
+            }
+            return false;
+        };
+
         int mvs[36]; uint64_t ch_my[36], ch_opp[36];
         const int nm = SortRootMoves(st, policy_logits, mvs, ch_my, ch_opp, child_vals);
         if (nm == 0) { out_score = 0; return -1; }
         const int emp = __builtin_popcountll(~(st.my | st.opp));
 
+        int fallback_sq = mvs[0];
+        int fallback_score = 0;
+        bool have_tt_exact = false;
+        if (emp >= 6) {
+            int tlo, thi, tbsq;
+            if (ProbeTT(Hash(st.my, st.opp), st.my, st.opp, tlo, thi, tbsq) &&
+                tlo == thi && tbsq >= 0 && tbsq < 64 &&
+                (LegalMovesSimd(st.my, st.opp) & (1ULL << tbsq))) {
+                fallback_sq = tbsq;
+                fallback_score = tlo;
+                have_tt_exact = true;
+            }
+        }
+        if (timed_out()) {
+            if (out_timed_out) *out_timed_out = true;
+            out_score = fallback_score;
+            return fallback_sq;
+        }
+
         if (num_threads <= 1 || emp < 12 || nm == 1) {
             uint64_t ln = 0;
-            int alpha = -65, best_sq = mvs[0];
+            AbortState ab{abp, deadline};
+            const AbortState* ab_ptr = abp ? &ab : nullptr;
+            int alpha = -65, best_sq = fallback_sq;
+            bool have_best = false;
             for (int i = 0; i < nm; ++i) {
+                if (timed_out()) break;
                 int v;
-                if (i == 0) v = -NegaMax(ch_opp[i], ch_my[i], -65, -alpha, emp - 1, false, ln);
+                if (i == 0) v = -NegaMax(ch_opp[i], ch_my[i], -65, -alpha, emp - 1, false, ln, 0.0f, ab_ptr);
                 else {
-                    v = -NegaMax(ch_opp[i], ch_my[i], -alpha - 1, -alpha, emp - 1, false, ln);
-                    if (v > alpha) v = -NegaMax(ch_opp[i], ch_my[i], -65, -v, emp - 1, false, ln);
+                    v = -NegaMax(ch_opp[i], ch_my[i], -alpha - 1, -alpha, emp - 1, false, ln, 0.0f, ab_ptr);
+                    if (abp && ab.aborted()) break;
+                    if (v > alpha) v = -NegaMax(ch_opp[i], ch_my[i], -65, -v, emp - 1, false, ln, 0.0f, ab_ptr);
                 }
-                if (v > alpha) { alpha = v; best_sq = mvs[i]; }
+                if (abp && ab.aborted()) break;
+                if (v > alpha) { alpha = v; best_sq = mvs[i]; have_best = true; }
             }
             nodes.store(ln, std::memory_order_relaxed);
+            if (timed) {
+                const bool to = timed_out();
+                if (to) {
+                    if (out_timed_out) *out_timed_out = true;
+                    if (have_best) { out_score = alpha; return best_sq; }
+                    out_score = fallback_score;
+                    return fallback_sq;
+                }
+            }
             out_score = alpha;
             return best_sq;
         }
 
         int init_a = -65, init_b = 65;
         if (emp >= 16) {
+            double wdl_timeout = 0.0;
+            if (timed) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    if (out_timed_out) *out_timed_out = true;
+                    out_score = fallback_score;
+                    return fallback_sq;
+                }
+                wdl_timeout = std::chrono::duration<double, std::milli>(deadline - now).count();
+                if (!(wdl_timeout > 0.0)) {
+                    if (out_timed_out) *out_timed_out = true;
+                    out_score = fallback_score;
+                    return fallback_sq;
+                }
+            }
             int wdl = 0;
-            int wmv = SolveWdlBestMove(st, wdl, policy_logits, 0.0, child_vals);
+            bool wdl_timed_out = false;
+            int wmv = SolveWdlBestMove(st, wdl, policy_logits, wdl_timeout, child_vals,
+                                       nullptr, 0.0f, &wdl_timed_out);
+            if (wdl_timed_out) {
+                if (out_timed_out) *out_timed_out = true;
+                // A proven win still supplies a best-known legal move, but do
+                // not treat a timed-out WDL result as an exact score.
+                if (wdl == 1 && wmv >= 0 && !have_tt_exact) {
+                    fallback_sq = wmv;
+                    fallback_score = 1;
+                }
+                out_score = fallback_score;
+                return fallback_sq;
+            }
+            if (wdl == -2 || wmv < 0) {
+                if (out_timed_out && timed_out()) *out_timed_out = true;
+                out_score = fallback_score;
+                return fallback_sq;
+            }
+            if (!have_tt_exact && wmv >= 0) {
+                fallback_sq = wmv;
+                fallback_score = wdl; // exact draw or sign bound when no TT exact
+            }
+            if (timed_out()) {
+                // Our own deadline elapsed around the WDL pre-search; do not
+                // return an exact draw/score from this path.
+                if (out_timed_out) *out_timed_out = true;
+                out_score = fallback_score;
+                return fallback_sq;
+            }
+            if (wdl == 0 && wmv >= 0) { out_score = 0; return wmv; }
             for (int i = 1; i < nm; ++i) {
                 if (mvs[i] == wmv) {
                     std::swap(mvs[0], mvs[i]);
@@ -997,12 +1312,12 @@ struct ExactEndgameSolver {
                     break;
                 }
             }
-            if (wdl == 0) { out_score = 0; return wmv; }
             if (wdl > 0) init_a = 1;
-            else         init_b = -1;
+            else         init_b = -1; // wdl == -1 (proven loss)
         }
 
-        int best_val = -65, best_sq = mvs[0], best_idx = 0;
+        int best_val = -65, best_sq = fallback_sq, best_idx = 0;
+        bool have_best = false;
         #ifdef _OPENMP
         #pragma omp parallel num_threads(num_threads)
         #endif
@@ -1011,60 +1326,97 @@ struct ExactEndgameSolver {
             #pragma omp single
             #endif
             {
-                best_val = -NegaMaxTask(ch_opp[0], ch_my[0], -init_b, -init_a, emp - 1, false);
-                if (best_val < init_a || best_val > init_b) {
-                    best_val = -NegaMaxTask(ch_opp[0], ch_my[0], -65, 65, emp - 1, false);
+                if (!(abp && abp->load(std::memory_order_relaxed)) &&
+                    !(timed && std::chrono::steady_clock::now() >= deadline)) {
+                    int v0 = -NegaMaxTask(ch_opp[0], ch_my[0], -init_b, -init_a, emp - 1, false, abp, deadline);
+                    if (!(abp && abp->load(std::memory_order_relaxed))) {
+                        if (v0 < init_a || v0 > init_b) {
+                            v0 = -NegaMaxTask(ch_opp[0], ch_my[0], -65, 65, emp - 1, false, abp, deadline);
+                        }
+                        if (!(abp && abp->load(std::memory_order_relaxed))) {
+                            best_val = v0;
+                            best_sq = mvs[0];
+                            best_idx = 0;
+                            have_best = true;
+                        }
+                    }
                 }
-                std::atomic<int> shared_a{std::max(best_val, init_a - 1)};
-                std::atomic_flag lock = ATOMIC_FLAG_INIT;
-                #ifdef _OPENMP
-                #pragma omp taskgroup
-                #endif
-                {
-                    for (int i = 1; i < nm; ++i) {
-                        const uint64_t cm = ch_my[i], co = ch_opp[i];
-                        const int mv = mvs[i], idx = i;
-                        #ifdef _OPENMP
-                        #pragma omp task firstprivate(cm, co, mv, idx, emp, init_b) shared(shared_a, lock, best_val, best_sq, best_idx)
-                        #endif
-                        {
-                            int a = shared_a.load(std::memory_order_acquire);
-                            if (a < init_b) {
-                                int v = -NegaMaxTask(co, cm, -a - 1, -a, emp - 1, false);
-                                if (v > a) v = -NegaMaxTask(co, cm, -init_b, -v, emp - 1, false);
-                                while (lock.test_and_set(std::memory_order_acquire)) {}
-                                if (v > best_val || (v == best_val && idx < best_idx)) {
-                                    best_val = v; best_sq = mv; best_idx = idx;
+                if (have_best) {
+                    std::atomic<int> shared_a{std::max(best_val, init_a - 1)};
+                    std::atomic_flag lock = ATOMIC_FLAG_INIT;
+                    #ifdef _OPENMP
+                    #pragma omp taskgroup
+                    #endif
+                    {
+                        for (int i = 1; i < nm; ++i) {
+                            if (abp && abp->load(std::memory_order_relaxed)) break;
+                            if (timed && std::chrono::steady_clock::now() >= deadline) {
+                                abort_flag.store(true, std::memory_order_relaxed);
+                                break;
+                            }
+                            const uint64_t cm = ch_my[i], co = ch_opp[i];
+                            const int mv = mvs[i], idx = i;
+                            #ifdef _OPENMP
+                            #pragma omp task firstprivate(cm, co, mv, idx, emp, init_b, abp, deadline) shared(shared_a, lock, best_val, best_sq, best_idx)
+                            #endif
+                            {
+                                if (!(abp && abp->load(std::memory_order_relaxed))) {
+                                    int a = shared_a.load(std::memory_order_acquire);
+                                    if (a < init_b) {
+                                        int v = -NegaMaxTask(co, cm, -a - 1, -a, emp - 1, false, abp, deadline);
+                                        if (!(abp && abp->load(std::memory_order_relaxed))) {
+                                            if (v > a) v = -NegaMaxTask(co, cm, -init_b, -v, emp - 1, false, abp, deadline);
+                                            if (!(abp && abp->load(std::memory_order_relaxed))) {
+                                                while (lock.test_and_set(std::memory_order_acquire)) {}
+                                                if (v > best_val || (v == best_val && idx < best_idx)) {
+                                                    best_val = v; best_sq = mv; best_idx = idx;
+                                                }
+                                                if (v > shared_a.load(std::memory_order_relaxed)) {
+                                                    shared_a.store(v, std::memory_order_release);
+                                                }
+                                                lock.clear(std::memory_order_release);
+                                            }
+                                        }
+                                    }
                                 }
-                                if (v > shared_a.load(std::memory_order_relaxed)) {
-                                    shared_a.store(v, std::memory_order_release);
-                                }
-                                lock.clear(std::memory_order_release);
                             }
                         }
                     }
                 }
             }
         }
-        StoreTT(Hash(st.my, st.opp), st.my, st.opp, best_val, best_val, best_sq, emp);
-        out_score = best_val;
-        return best_sq;
+        const bool to = timed_out();
+        if (to && out_timed_out) *out_timed_out = true;
+        if (have_best && !to) {
+            StoreTT(Hash(st.my, st.opp), st.my, st.opp, best_val, best_val, best_sq, emp);
+            out_score = best_val;
+            return best_sq;
+        }
+        if (have_best) { out_score = best_val; return best_sq; }
+        out_score = fallback_score;
+        return fallback_sq;
     }
 
+    // Existing timeout semantics preserved: timeout_ms <= 0 disables timeout,
+    // and on timeout without a proven result out_wdl = -2 and -1 is returned.
+    // out_timed_out (optional) is set true whenever deadline/abort fires.
+    // On timeout, a proven win (best_wdl == 1) remains a valid proof, but a
+    // draw/loss or unknown result is not reported as proven because not all
+    // root moves completed; those return out_wdl = -2 / -1 instead.
     int SolveWdlBestMove(const Othello8State& st, int& out_wdl, const float* policy_logits = nullptr,
                          double timeout_ms = 0.0, const float* child_vals = nullptr,
-                         const float (*ply1_vals_by_sq)[64] = nullptr, float mpc_z = 0.0f) {
+                         const float (*ply1_vals_by_sq)[64] = nullptr, float mpc_z = 0.0f,
+                         bool* out_timed_out = nullptr) {
+        if (out_timed_out) *out_timed_out = false;
         nodes.store(0, std::memory_order_relaxed);
+        const bool timed = (timeout_ms > 0.0);
+        std::atomic<bool> abort_flag{false};
+        const std::atomic<bool>* abp = timed ? &abort_flag : nullptr;
+        const auto deadline = DeadlineAfterMs(timeout_ms);
         int mvs[36]; uint64_t ch_my[36], ch_opp[36];
         const int nm = SortRootMoves(st, policy_logits, mvs, ch_my, ch_opp, child_vals);
         if (nm == 0) { out_wdl = 0; return -1; }
         const int emp = __builtin_popcountll(~(st.my | st.opp));
-
-        std::atomic<bool> abort_flag{false};
-        const std::atomic<bool>* abp = (timeout_ms > 0.0) ? &abort_flag : nullptr;
-        const auto deadline = (timeout_ms > 0.0)
-            ? (std::chrono::steady_clock::now() + std::chrono::microseconds(int64_t(timeout_ms * 1000.0)))
-            : std::chrono::steady_clock::time_point::max();
 
         int best_wdl = -2, best_sq = mvs[0];
         #ifdef _OPENMP
@@ -1089,6 +1441,7 @@ struct ExactEndgameSolver {
                         #endif
                         {
                             for (int i = 1; i < nm; ++i) {
+                                if (abp && abp->load(std::memory_order_relaxed)) break;
                                 const uint64_t cm = ch_my[i], co = ch_opp[i];
                                 const int mv = mvs[i];
                                 const float* p1_i = ply1_vals_by_sq ? ply1_vals_by_sq[mv] : nullptr;
@@ -1120,7 +1473,14 @@ struct ExactEndgameSolver {
                 }
             }
         }
-        if (abort_flag.load(std::memory_order_relaxed) && best_wdl < 0) {
+        bool aborted = abort_flag.load(std::memory_order_relaxed);
+        if (timed && !aborted && std::chrono::steady_clock::now() >= deadline) {
+            abort_flag.store(true, std::memory_order_relaxed);
+            aborted = true;
+        }
+        if (out_timed_out) *out_timed_out = aborted;
+        if (aborted && best_wdl < 1) {
+            // Draw/loss/unknown was not fully proven across all root moves.
             out_wdl = -2;
             return -1;
         }

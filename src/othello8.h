@@ -133,7 +133,8 @@ struct Othello8State {
     }
 
     bool operator==(const Othello8State& o) const {
-        return my == o.my && opp == o.opp && black_to_move == o.black_to_move;
+        return my == o.my && opp == o.opp && black_to_move == o.black_to_move &&
+               passed_last == o.passed_last;
     }
 
     uint64_t LegalMask()  const { return LegalMovesBitboard(my, opp); }
@@ -151,17 +152,37 @@ struct Othello8State {
     }
 
     Othello8State Apply(int sq) const {
+        if ((my & opp) != 0) {
+            throw std::invalid_argument("Othello8State::Apply: overlapping my/opp bitboards");
+        }
+        if (sq < -1 || sq >= 64) {
+            throw std::invalid_argument("Othello8State::Apply: square " + std::to_string(sq) +
+                                        " out of range [-1, 63]");
+        }
         Othello8State nxt;
         nxt.black_to_move = !black_to_move;
-        if (sq < 0) {
+        if (sq == -1) {
+            if (LegalMask() != 0) {
+                throw std::invalid_argument("Othello8State::Apply: pass (-1) only allowed when no legal move exists");
+            }
+            if (LegalMovesBitboard(opp, my) == 0) {
+                throw std::invalid_argument("Othello8State::Apply: ambiguous pass in terminal position");
+            }
             nxt.my          = opp;
             nxt.opp         = my;
             nxt.passed_last = true;
             return nxt;
         }
+        const uint64_t bit = 1ULL << sq;
+        if (((my | opp) & bit) != 0) {
+            throw std::invalid_argument("Othello8State::Apply: square " + std::to_string(sq) + " is occupied");
+        }
         const uint64_t fl = FlipsBitboard(my, opp, sq);
+        if (fl == 0) {
+            throw std::invalid_argument("Othello8State::Apply: illegal move at square " + std::to_string(sq));
+        }
         nxt.my          = opp & ~fl;
-        nxt.opp         = my | (1ULL << sq) | fl;
+        nxt.opp         = my | bit | fl;
         nxt.passed_last = false;
         return nxt;
     }
@@ -197,30 +218,54 @@ static inline int CoordToSquare(const std::string& coord) {
 }
 
 static inline Othello8State ParseBoard64(const std::string& raw, bool black_to_move) {
+    if (raw.empty()) {
+        throw std::invalid_argument("ParseBoard64: empty board string");
+    }
     std::string s;
     s.reserve(64);
-    for (char c : raw) {
-        if (std::isspace(static_cast<unsigned char>(c)) || c == '|' || c == '/') continue;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const char c = raw[i];
+        if (c == '/' || c == '|' || std::isspace(static_cast<unsigned char>(c))) {
+            // Formatting separators are allowed only between complete ranks.
+            if (s.empty() || s.size() >= 64 || (s.size() % 8) != 0) {
+                throw std::invalid_argument("ParseBoard64: misplaced row separator or whitespace");
+            }
+            continue;
+        }
         s.push_back(c);
+        if (s.size() > 64) {
+            throw std::invalid_argument("ParseBoard64: expected exactly 64 squares, got extra characters");
+        }
     }
     if (s.size() != 64) {
-        throw std::runtime_error("Expected 64 board squares (X/O/.), got " + std::to_string(s.size()));
+        throw std::invalid_argument("ParseBoard64: expected 64 board squares (X/O/.), got " +
+                                    std::to_string(s.size()));
     }
     uint64_t blk = 0, wht = 0;
     for (int sq = 0; sq < 64; ++sq) {
         const char ch = static_cast<char>(std::toupper(static_cast<unsigned char>(s[size_t(sq)])));
-        if (ch == 'X' || ch == 'B' || ch == '#')      blk |= (1ULL << sq);
-        else if (ch == 'O' || ch == 'W')              wht |= (1ULL << sq);
-        else if (ch == '.' || ch == '-' || ch == '_') { /* empty */ }
+        if (ch == 'X')      blk |= (1ULL << sq);
+        else if (ch == 'O') wht |= (1ULL << sq);
+        else if (ch == '.') { /* empty */ }
         else {
-            throw std::runtime_error(std::string("Invalid board character '") + s[size_t(sq)] +
-                                     "' (expected X/O/.)");
+            throw std::invalid_argument(std::string("ParseBoard64: invalid board character '") + s[size_t(sq)] +
+                                        "' (expected X/O/.)");
         }
+    }
+    if ((blk & wht) != 0) {
+        throw std::invalid_argument("ParseBoard64: overlapping X/O pieces");
+    }
+    if (blk == 0 || wht == 0) {
+        throw std::invalid_argument("ParseBoard64: board must contain both X and O pieces (not playable)");
+    }
+    if (__builtin_popcountll(blk) + __builtin_popcountll(wht) < 4) {
+        throw std::invalid_argument("ParseBoard64: board has fewer than 4 discs (not a legal Othello position)");
     }
     Othello8State st;
     st.black_to_move = black_to_move;
     st.my  = black_to_move ? blk : wht;
     st.opp = black_to_move ? wht : blk;
+    st.passed_last = false;
     return st;
 }
 
@@ -265,6 +310,12 @@ static inline std::string FormatOthello8BoardAscii(const Othello8State& s, int h
 }
 
 static inline uint64_t PerftOthello8(const Othello8State& s, int depth) {
+    if (depth < 0) {
+        throw std::invalid_argument("PerftOthello8: negative depth " + std::to_string(depth));
+    }
+    if ((s.my & s.opp) != 0) {
+        throw std::invalid_argument("PerftOthello8: overlapping my/opp bitboards");
+    }
     if (depth == 0) return 1ULL;
     const uint64_t leg = s.LegalMask();
     if (!leg) {
